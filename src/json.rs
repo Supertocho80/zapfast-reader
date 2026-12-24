@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 
 use crate::pytext::{py_float_repr, py_lstrip};
@@ -126,6 +127,7 @@ fn py_str_repr(s: &str) -> String {
 /// - Lone UTF-16 surrogates become U+FFFD
 pub fn parse_json(input: &str) -> Result<PyJson, JsonError> {
     let mut p = Parser {
+        src: input,
         bytes: input.as_bytes(),
         pos: 0,
         depth: 0,
@@ -140,6 +142,7 @@ pub fn parse_json(input: &str) -> Result<PyJson, JsonError> {
 }
 
 struct Parser<'a> {
+    src: &'a str,
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
@@ -204,6 +207,7 @@ impl<'a> Parser<'a> {
         self.pos += 1; // '{'
         self.skip_ws();
         let mut entries: Vec<(String, PyJson)> = Vec::new();
+        let mut index: Option<HashMap<String, usize>> = None;
         if self.peek() == Some(b'}') {
             self.pos += 1;
             self.depth -= 1;
@@ -223,10 +227,26 @@ impl<'a> Parser<'a> {
             self.skip_ws();
             let val = self.parse_value()?;
             // Duplicate keys keep first position with last value.
-            if let Some(existing) = entries.iter_mut().find(|(k, _)| k == &key) {
+            if let Some(ref mut map) = index {
+                if let Some(&idx) = map.get(&key) {
+                    entries[idx].1 = val;
+                } else {
+                    let idx = entries.len();
+                    map.insert(key.clone(), idx);
+                    entries.push((key, val));
+                }
+            } else if let Some(existing) = entries.iter_mut().find(|(k, _)| k == &key) {
                 existing.1 = val;
             } else {
                 entries.push((key, val));
+                if entries.len() > 32 {
+                    let map: HashMap<String, usize> = entries
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (k, _))| (k.clone(), i))
+                        .collect();
+                    index = Some(map);
+                }
             }
             self.skip_ws();
             match self.peek() {
@@ -278,6 +298,21 @@ impl<'a> Parser<'a> {
         self.pos += 1; // '"'
         let mut out = String::new();
         while self.pos < self.bytes.len() {
+            let start = self.pos;
+            while self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                if b == b'"' || b == b'\\' || b < 0x20 {
+                    break;
+                }
+                self.pos += 1;
+            }
+            if self.pos > start {
+                // Both boundaries are ASCII delimiters or EOF, so this slice is valid UTF-8.
+                out.push_str(&self.src[start..self.pos]);
+            }
+            if self.pos >= self.bytes.len() {
+                return Err(());
+            }
             let b = self.bytes[self.pos];
             if b == b'"' {
                 self.pos += 1;
@@ -287,58 +322,48 @@ impl<'a> Parser<'a> {
                 // Strict JSON rejects unescaped control characters.
                 return Err(());
             }
-            if b == b'\\' {
-                self.pos += 1;
-                let esc = *self.bytes.get(self.pos).ok_or(())?;
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000C}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let code = self.parse_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&code) {
-                            // High surrogate: check if followed by \uXXXX low surrogate.
-                            if self.bytes[self.pos..].starts_with(b"\\u") {
-                                let saved = self.pos;
-                                self.pos += 2;
-                                if let Ok(low) = self.parse_hex4()
-                                    && (0xDC00..=0xDFFF).contains(&low)
-                                {
-                                    let combined = 0x10000
-                                        + (((code as u32) - 0xD800) << 10)
-                                        + ((low as u32) - 0xDC00);
-                                    if let Some(ch) = char::from_u32(combined) {
-                                        out.push(ch);
-                                        continue;
-                                    }
+            // b == b'\\'
+            self.pos += 1;
+            let esc = *self.bytes.get(self.pos).ok_or(())?;
+            self.pos += 1;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'b' => out.push('\u{0008}'),
+                b'f' => out.push('\u{000C}'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' => {
+                    let code = self.parse_hex4()?;
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        // High surrogate: check if followed by \uXXXX low surrogate.
+                        if self.bytes[self.pos..].starts_with(b"\\u") {
+                            let saved = self.pos;
+                            self.pos += 2;
+                            if let Ok(low) = self.parse_hex4()
+                                && (0xDC00..=0xDFFF).contains(&low)
+                            {
+                                let combined = 0x10000
+                                    + (((code as u32) - 0xD800) << 10)
+                                    + ((low as u32) - 0xDC00);
+                                if let Some(ch) = char::from_u32(combined) {
+                                    out.push(ch);
+                                    continue;
                                 }
-                                // Not a valid low surrogate; rewind so next iteration handles it.
-                                self.pos = saved;
                             }
-                            out.push('\u{FFFD}');
-                        } else if (0xDC00..=0xDFFF).contains(&code) {
-                            out.push('\u{FFFD}');
-                        } else {
-                            out.push(char::from_u32(code as u32).ok_or(())?);
+                            // Not a valid low surrogate; rewind so next iteration handles it.
+                            self.pos = saved;
                         }
+                        out.push('\u{FFFD}');
+                    } else if (0xDC00..=0xDFFF).contains(&code) {
+                        out.push('\u{FFFD}');
+                    } else {
+                        out.push(char::from_u32(code as u32).ok_or(())?);
                     }
-                    _ => return Err(()),
                 }
-            } else if b < 0x80 {
-                out.push(b as char);
-                self.pos += 1;
-            } else {
-                // Valid UTF-8 sequence (input is &str).
-                let s = std::str::from_utf8(&self.bytes[self.pos..]).map_err(|_| ())?;
-                let ch = s.chars().next().ok_or(())?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                _ => return Err(()),
             }
         }
         Err(())
@@ -435,7 +460,42 @@ pub fn content_text(raw: &str) -> String {
             Some(k) if k.is_truthy() => k.py_str(),
             _ => "message".to_string(),
         };
-        return format!("[{kind_str}]");
+        let base = format!("[{kind_str}]");
+        let caption = obj
+            .get("caption")
+            .and_then(PyJson::as_str)
+            .filter(|s| !s.is_empty());
+        match kind_str.as_str() {
+            "document" => {
+                let file_name = obj
+                    .get("file_name")
+                    .and_then(PyJson::as_str)
+                    .filter(|s| !s.is_empty());
+                match (file_name, caption) {
+                    (Some(fname), Some(cap)) => return format!("{base} {fname}: {cap}"),
+                    (Some(fname), None) => return format!("{base} {fname}"),
+                    (None, Some(cap)) => return format!("{base} {cap}"),
+                    (None, None) => return base,
+                }
+            }
+            "poll" => {
+                let extra = caption.or_else(|| {
+                    obj.get("question")
+                        .and_then(PyJson::as_str)
+                        .filter(|s| !s.is_empty())
+                });
+                if let Some(extra) = extra {
+                    return format!("{base} {extra}");
+                }
+                return base;
+            }
+            _ => {
+                if let Some(cap) = caption {
+                    return format!("{base} {cap}");
+                }
+                return base;
+            }
+        }
     }
     raw.to_string()
 }

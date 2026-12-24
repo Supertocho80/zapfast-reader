@@ -216,7 +216,14 @@ fn sanitize_sqlite_error(err: &rusqlite::Error) -> String {
 }
 
 fn configure_connection(conn: &Connection, key_hex: &Zeroizing<String>) -> rusqlite::Result<()> {
-    let mut pragma = Zeroizing::new(format!("PRAGMA key = \"x'{}'\";", key_hex.as_str()));
+    const PREFIX: &str = "PRAGMA key = \"x'";
+    const SUFFIX: &str = "'\";";
+    let mut pragma = Zeroizing::new(String::with_capacity(
+        PREFIX.len() + key_hex.len() + SUFFIX.len(),
+    ));
+    pragma.push_str(PREFIX);
+    pragma.push_str(key_hex.as_str());
+    pragma.push_str(SUFFIX);
     let res = conn.execute_batch(&pragma);
     pragma.clear();
     res?;

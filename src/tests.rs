@@ -13,13 +13,17 @@ use zeroize::Zeroizing;
 
 use crate::cli::{HELP_TEXT, ParseOutcome, USAGE_TEXT, VERSION_TEXT, parse_args, parse_py_int};
 use crate::commands::{
-    AppError, MessageRow, fmt_ts, range_for_date_mode, run_command, sender_label,
+    AppError, MessageRow, fmt_ts, query_attachments, query_search_messages, range_for_date_mode,
+    run_command, sender_label, start_of_day,
 };
 use crate::config::{EnvConfig, resolve_config, resolve_timezone, validate_account_id};
 use crate::db::{DB_NAME, OpenRoute, SqlVal, with_archive};
 use crate::json::{PyJson, content_text, parse_json};
 use crate::keyring::derive_keyring_username;
-use crate::pytext::{clean, most_common, norm, parse_iso_date, py_float_repr, safe_name};
+use crate::pytext::{
+    clean, clean_line, most_common, norm, parse_iso_date, py_float_repr, py_strip, redact,
+    safe_name, strip_controls,
+};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -85,11 +89,8 @@ fn test_clean_jids_and_phones_and_py_ws() {
         clean("Hello 12345@s.whatsapp.net and group@g.us and x@lid and y@c.us"),
         "Hello [redacted] and [redacted] and [redacted] and [redacted]"
     );
-    // U+001C..U+001F act as whitespace in Python \s (separating JID and inside phone numbers).
-    assert_eq!(
-        clean("abc\u{001c}foo@s.whatsapp.net"),
-        "abc\u{001c}[redacted]"
-    );
+    // U+001C..U+001F are neutralized to ASCII space before redaction.
+    assert_eq!(clean("abc\u{001c}foo@s.whatsapp.net"), "abc [redacted]");
     assert_eq!(clean("Tel: +34 612-345-678!"), "Tel: [redacted number]!");
     assert_eq!(
         clean("Num: 612\u{001f}345\u{001d}678"),
@@ -1106,4 +1107,459 @@ fn test_hooks_dir_override() {
         cfg.account_state_dir,
         PathBuf::from("/tmp/custom-test-archive")
     );
+}
+
+#[test]
+fn test_strip_controls_redaction_and_clean_line() {
+    // Line ending normalization and C0/DEL/C1 handling.
+    assert_eq!(
+        strip_controls("a\r\nb\rc\u{0085}d\u{2028}e\u{2029}f\x0bg\x0ch"),
+        "a\nb\nc\nd\ne\nf\ng\nh"
+    );
+    assert_eq!(
+        strip_controls("keep\n\tand\x1b[31mred\x00\x7f\u{009b}end"),
+        "keep\n\tand [31mred   end"
+    );
+    // Invisible / bidi evasion chars removed; ZWJ, ZWNJ, variation selectors kept.
+    let evasive = "a\u{00AD}\u{200B}\u{200E}\u{200F}\u{061C}\u{202A}\u{202E}\u{2060}\u{2064}\u{2066}\u{2069}\u{FEFF}\u{180E}b\u{200C}\u{200D}\u{FE0F}c";
+    assert_eq!(strip_controls(evasive), "ab\u{200C}\u{200D}\u{FE0F}c");
+    // clean_line flattens \n and \t.
+    assert_eq!(
+        clean_line("line1\r\n\tline2\x1b]0;title\x07"),
+        "line1  line2 ]0;title "
+    );
+
+    // Number split by U+200B is redacted.
+    assert_eq!(
+        clean("Call +34\u{200B}612\u{200B}345\u{200B}678"),
+        "Call [redacted number]"
+    );
+    assert_eq!(
+        clean("Num 612\u{200B}345\u{200B}678"),
+        "Num [redacted number]"
+    );
+
+    // Expanded JID patterns (case-insensitive, trailing \b).
+    assert_eq!(
+        clean("A@S.WHATSAPP.NET b@G.US c@HOSTED.LID d@hosted e@LID f@c.us"),
+        "[redacted] [redacted] [redacted] [redacted] [redacted] [redacted]"
+    );
+    assert_eq!(
+        clean("status@broadcast 120363_12:34@newsletter 99-1.2@bot 12@call 34@msgr 56@interop"),
+        "[redacted] [redacted] [redacted] [redacted] [redacted] [redacted]"
+    );
+    assert_eq!(
+        clean("user@lidbar user@example.com"),
+        "user@lidbar user@example.com"
+    );
+
+    // Expanded phone number patterns.
+    assert_eq!(clean("+(49) 30/123456"), "[redacted number]");
+    assert_eq!(clean("+1 (555) 123\u{2013}4567"), "[redacted number]");
+    assert_eq!(clean("(+34) 612-345-678"), "[redacted number]");
+    assert_eq!(clean("(555) 123-4567"), "[redacted number]");
+    assert_eq!(
+        clean("555.123.4567 and 612.345.678"),
+        "[redacted number] and [redacted number]"
+    );
+    assert_eq!(clean("06.12.34.56.78"), "[redacted number]");
+    assert_eq!(clean("612\u{2010}345\u{2015}678"), "[redacted number]");
+
+    // Must NOT redact common non-phone tokens.
+    for safe in [
+        "1.5",
+        "v1.2.3",
+        "10:30",
+        "192.168.1.10",
+        "12.50 EUR",
+        "(2026)",
+    ] {
+        assert_eq!(clean(safe), safe, "should not redact {safe:?}");
+        assert_eq!(redact(safe), safe, "redact should not alter {safe:?}");
+    }
+}
+
+#[test]
+fn test_sender_label_strips_controls_before_redaction_check() {
+    let mut names = HashMap::new();
+    names.insert(SqlVal::Text("u1".into()), "Alice\u{200E}".into());
+    names.insert(SqlVal::Text("u2".into()), "+34\u{200B}600 111 222".into());
+
+    let mk = |sender: &str, sender_name: Option<&str>| MessageRow {
+        chat: SqlVal::Text("c1".into()),
+        sender: SqlVal::Text(sender.into()),
+        sender_name: sender_name.map(str::to_string),
+        from_me: false,
+        timestamp: 0.0,
+        content: None,
+    };
+
+    // Stray U+200E does not turn a valid name into "Unknown".
+    assert_eq!(sender_label(&mk("u3", Some("Bob\u{200E}")), &names), "Bob");
+    assert_eq!(sender_label(&mk("u1", None), &names), "Alice");
+    // Phone split by U+200B is still caught and becomes "Unknown".
+    assert_eq!(sender_label(&mk("u2", None), &names), "Unknown");
+}
+
+#[test]
+fn test_cli_blocks_terminal_escapes_and_finds_captions_and_extracts_long_cjk() {
+    let dir = TestTempDir::new("security-captions-cjk");
+    let db_path = dir.path().join(DB_NAME);
+    let cache_dir = dir.path().join("cache");
+    let dest_dir = dir.path().join("dest");
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    let cjk_cached = cache_dir.join("cached.pdf");
+    fs::write(&cjk_cached, b"CJKPDF").unwrap();
+    let long_cjk_name = format!("{}.pdf", "日本語ファイル名".repeat(15)); // 120 chars, 360 bytes
+
+    let key = Zeroizing::new(INVENTED_KEY_HEX.to_string());
+    {
+        let writer = Connection::open(&db_path).unwrap();
+        create_encrypted_schema(&writer, INVENTED_KEY_HEX);
+        writer
+            .execute(
+                "INSERT INTO chats VALUES ('c1', ?1, 'group', 1735000400)",
+                ["Chat\x1b]0;pwn\x07Name\nExtra"],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO messages VALUES ('c1', 'u1', 'Eve', 0, 1735000100, ?1)",
+                [r#"{"kind":"text","text":"Hello \u001b[31mred\u001b[0m \u001b]2;osc\u0007 world"}"#],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO messages VALUES ('c1', 'u1', 'Eve', 0, 1735000200, ?1)",
+                [r#"{"kind":"image","caption":"Sunset over Pyrenees"}"#],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO messages VALUES ('c1', 'u1', 'Eve', 0, 1735000250, ?1)",
+                [format!(
+                    r#"{{"kind":"document","file_name":"{}","caption":"Quarterly report","media":{{"path":"{}"}}}}"#,
+                    long_cjk_name,
+                    cjk_cached.display()
+                )],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO messages VALUES ('c1', 'u1', 'Eve', 0, 1735000300, ?1)",
+                [r#"{"kind":"document","file_name":"bad\u001b[2Jname.pdf"}"#],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO messages VALUES ('c1', 'u1', 'Eve', 0, 1735000350, ?1)",
+                [r#"{"kind":"poll","question":"Friday dinner?"}"#],
+            )
+            .unwrap();
+    }
+
+    // 1. --chat output contains no ESC or BEL.
+    let chat_args = match parse_args(&s(&["--chat", "Chat"])) {
+        ParseOutcome::Args(a) => a,
+        other => panic!("{other:?}"),
+    };
+    let mut out = Vec::new();
+    run_command(
+        &chat_args,
+        None,
+        None,
+        Madrid,
+        dir.path(),
+        &cache_dir,
+        &key,
+        &mut out,
+    )
+    .unwrap();
+    let chat_text = String::from_utf8(out).unwrap();
+    assert!(!chat_text.contains('\x1b'), "ESC leaked: {chat_text:?}");
+    assert!(!chat_text.contains('\x07'), "BEL leaked: {chat_text:?}");
+    assert!(
+        chat_text.contains("[image] Sunset over Pyrenees"),
+        "got: {chat_text}"
+    );
+    assert!(
+        chat_text.contains("[poll] Friday dinner?"),
+        "got: {chat_text}"
+    );
+
+    // 2. --search finds image caption and document caption.
+    let search_args = match parse_args(&s(&["--search", "Pyrenees"])) {
+        ParseOutcome::Args(a) => a,
+        other => panic!("{other:?}"),
+    };
+    let mut s_out = Vec::new();
+    run_command(
+        &search_args,
+        None,
+        None,
+        Madrid,
+        dir.path(),
+        &cache_dir,
+        &key,
+        &mut s_out,
+    )
+    .unwrap();
+    let s_text = String::from_utf8(s_out).unwrap();
+    assert!(
+        s_text.contains("[image] Sunset over Pyrenees"),
+        "got: {s_text}"
+    );
+    assert!(!s_text.contains('\x1b'), "ESC leaked in search: {s_text:?}");
+
+    // 3. --attachments --extract extracts long CJK filename without NAME_MAX failure and leaks no ESC.
+    let att_args = match parse_args(&s(&[
+        "--attachments",
+        "--chat",
+        "Chat",
+        "--extract",
+        dest_dir.to_str().unwrap(),
+    ])) {
+        ParseOutcome::Args(a) => a,
+        other => panic!("{other:?}"),
+    };
+    let mut a_out = Vec::new();
+    run_command(
+        &att_args,
+        None,
+        None,
+        Madrid,
+        dir.path(),
+        &cache_dir,
+        &key,
+        &mut a_out,
+    )
+    .unwrap();
+    let a_text = String::from_utf8(a_out).unwrap();
+    assert!(
+        !a_text.contains('\x1b'),
+        "ESC leaked in attachments: {a_text:?}"
+    );
+    assert!(a_text.contains("1 copied"), "got: {a_text}");
+    let extracted_files: Vec<_> = fs::read_dir(&dest_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(extracted_files.len(), 1);
+    assert!(extracted_files[0].len() <= 255);
+    assert!(extracted_files[0].ends_with(".pdf"));
+}
+
+#[test]
+fn test_json_linear_parse_string_and_big_object() {
+    // 200 KB non-ASCII string must parse linearly and quickly.
+    let payload = "é".repeat(100_000); // 200 KB UTF-8
+    let raw = format!(r#"{{"msg":"{payload}"}}"#);
+    let start = std::time::Instant::now();
+    let val = parse_json(&raw).expect("valid 200KB non-ASCII JSON");
+    let elapsed = start.elapsed();
+    assert_eq!(
+        val.get("msg").and_then(PyJson::as_str),
+        Some(payload.as_str())
+    );
+    assert!(
+        elapsed.as_secs() < 2,
+        "parse_string took too long: {elapsed:?}"
+    );
+
+    // Big object (>32 keys) with duplicate key preserves first-position / last-value semantics.
+    let mut parts = Vec::new();
+    for i in 0..200 {
+        parts.push(format!(r#""k{i}":{i}"#));
+    }
+    parts.push(r#""k5":9999"#.to_string());
+    let big_json = format!("{{{}}}", parts.join(","));
+    let big_obj = parse_json(&big_json).expect("valid big object");
+    let entries = big_obj.as_object().unwrap();
+    assert_eq!(entries.len(), 200);
+    assert_eq!(entries[5].0, "k5");
+    assert_eq!(entries[5].1, PyJson::Int("9999".to_string()));
+}
+
+#[test]
+fn test_content_text_captions_document_and_poll() {
+    assert_eq!(
+        content_text(r#"{"kind":"image","caption":"some caption"}"#),
+        "[image] some caption"
+    );
+    assert_eq!(
+        content_text(r#"{"kind":"document","file_name":"report.pdf"}"#),
+        "[document] report.pdf"
+    );
+    assert_eq!(
+        content_text(r#"{"kind":"document","file_name":"report.pdf","caption":"Q4 summary"}"#),
+        "[document] report.pdf: Q4 summary"
+    );
+    assert_eq!(
+        content_text(r#"{"kind":"poll","question":"Pizza or sushi?"}"#),
+        "[poll] Pizza or sushi?"
+    );
+    assert_eq!(content_text(r#"{"caption":"orphan"}"#), "[message] orphan");
+}
+
+#[test]
+fn test_safe_name_byte_limits_for_cjk() {
+    let long_cjk = format!("{}.{}", "漢".repeat(120), "字".repeat(20));
+    let out = safe_name(&long_cjk);
+    let (stem, ext) = crate::pytext::py_splitext(&out);
+    assert!(stem.len() <= 200, "stem bytes = {}", stem.len());
+    assert!(ext.len() <= 40, "ext bytes = {}", ext.len());
+    assert!(out.len() <= 240, "total bytes = {}", out.len());
+}
+
+#[test]
+fn test_start_of_day_midnight_dst_skip() {
+    let santiago = chrono_tz::America::Santiago;
+    let d_santiago = NaiveDate::from_ymd_opt(2024, 9, 8).unwrap();
+    let sod_s = start_of_day(d_santiago, santiago).expect("Santiago DST skip");
+    assert_eq!(
+        sod_s.format("%Y-%m-%d %H:%M").to_string(),
+        "2024-09-08 01:00"
+    );
+    let (s, u) = range_for_date_mode(true, None, d_santiago, santiago).unwrap();
+    assert_eq!(u.unwrap() - s.unwrap(), 23 * 3600);
+    assert!(range_for_date_mode(false, Some("2024-09-08"), d_santiago, santiago).is_ok());
+
+    let cairo = chrono_tz::Africa::Cairo;
+    let d_cairo = NaiveDate::from_ymd_opt(2024, 4, 26).unwrap();
+    let sod_c = start_of_day(d_cairo, cairo).expect("Cairo DST skip");
+    assert_eq!(
+        sod_c.format("%Y-%m-%d %H:%M").to_string(),
+        "2024-04-26 01:00"
+    );
+    let (sc, uc) = range_for_date_mode(true, None, d_cairo, cairo).unwrap();
+    assert_eq!(uc.unwrap() - sc.unwrap(), 23 * 3600);
+    assert!(range_for_date_mode(false, Some("2024-04-26"), d_cairo, cairo).is_ok());
+}
+
+#[test]
+fn test_streaming_search_and_attachments_ordering_out_of_order_timestamps() {
+    let dir = TestTempDir::new("stream-order");
+    let db_path = dir.path().join(DB_NAME);
+    let conn = Connection::open(&db_path).unwrap();
+    create_encrypted_schema(&conn, INVENTED_KEY_HEX);
+    conn.execute_batch(
+        "INSERT INTO chats VALUES ('c1', 'Alpha', 'group', 300);
+         INSERT INTO messages VALUES ('c1', 'u1', 'A', 0, 300, '{\"kind\":\"text\",\"text\":\"needle third\"}');
+         INSERT INTO messages VALUES ('c1', 'u1', 'A', 0, 100, '{\"kind\":\"text\",\"text\":\"needle first\"}');
+         INSERT INTO messages VALUES ('c1', 'u1', 'A', 0, 200, '{\"kind\":\"text\",\"text\":\"needle tie-1\"}');
+         INSERT INTO messages VALUES ('c1', 'u1', 'A', 0, 200, '{\"kind\":\"text\",\"text\":\"needle tie-2\"}');
+         INSERT INTO messages VALUES ('c1', 'u1', 'A', 0, 250, '{\"kind\":\"image\",\"file_name\":\"b.jpg\"}');
+         INSERT INTO messages VALUES ('c1', 'u1', 'A', 0, 150, '{\"kind\":\"image\",\"file_name\":\"a.jpg\"}');",
+    )
+    .unwrap();
+
+    let sr = query_search_messages(&conn, "needle", None, None, None)
+        .ok()
+        .expect("search should succeed");
+    let texts: Vec<&str> = sr
+        .hits
+        .iter()
+        .map(|r| r.content.as_deref().unwrap())
+        .collect();
+    assert_eq!(
+        texts,
+        vec![
+            "needle first",
+            "needle tie-1",
+            "needle tie-2",
+            "needle third"
+        ]
+    );
+
+    let ar = query_attachments(&conn, None, None, None, None)
+        .ok()
+        .expect("attachments should succeed");
+    let fnames: Vec<&str> = ar
+        .hits
+        .iter()
+        .map(|(_, o)| o.get("file_name").unwrap().as_str().unwrap())
+        .collect();
+    assert_eq!(fnames, vec!["a.jpg", "b.jpg"]);
+}
+
+#[test]
+fn test_norm_ascii_fast_path_matches_slow_path() {
+    use unicode_normalization::{UnicodeNormalization, char::canonical_combining_class};
+
+    let norm_slow = |text: &str| -> String {
+        let stripped: String = text
+            .nfkd()
+            .filter(|&c| canonical_combining_class(c) == 0)
+            .collect();
+        let lower = stripped.to_lowercase();
+        py_strip(&lower).to_string()
+    };
+
+    let samples = [
+        "",
+        "   ",
+        "Hello World!",
+        "\t\n\x0b\x0c\r ABC 123 \x1c\x1d\x1e\x1f",
+        "\x0bMiddle\x0b",
+        "MixedCase_0123456789-+=[]{}",
+        "  leading and trailing  ",
+        "\x00\x01\x02\x1b[31mRed\x7f",
+        "Café Ñandú",
+        "  A\u{0301}rbol  ",
+    ];
+    for s in samples {
+        assert_eq!(norm(s), norm_slow(s), "mismatch on {s:?}");
+    }
+    // Every single ASCII code point individually and surrounded by letters.
+    for b in 0u8..=127 {
+        let c = b as char;
+        let single = c.to_string();
+        let wrapped = format!("{c}AbC{c}");
+        assert_eq!(norm(&single), norm_slow(&single), "byte {b:#x}");
+        assert_eq!(norm(&wrapped), norm_slow(&wrapped), "wrapped {b:#x}");
+    }
+}
+
+#[test]
+fn test_harden_process_runs_safely() {
+    crate::harden_process();
+}
+
+#[test]
+fn test_invisible_characters_cannot_split_numbers_or_jids() {
+    use crate::pytext::clean;
+    for t in [
+        "612\u{200D}345\u{200D}678",
+        "612\u{200C}345\u{200C}678",
+        "6\u{034F}12 34\u{034F}5 6\u{034F}78",
+        "6\u{FE0F}\u{20E3}1\u{FE0F}\u{20E3}2345678",
+    ] {
+        let out = clean(&format!("a \u{e9} {t} b"));
+        assert!(out.starts_with("a \u{e9} [redacted number]"), "{out:?}");
+        assert!(out.ends_with(" b"), "{out:?}");
+        assert!(!out.contains(|c: char| c.is_ascii_digit()), "{out:?}");
+    }
+    assert_eq!(clean("+34 612\u{FE0F}345\u{FE0F}678"), "[redacted number]");
+    assert_eq!(clean("1234@l\u{200D}id"), "[redacted]");
+    assert_eq!(clean("1234567@lid_x"), "[redacted]_x");
+    assert_eq!(
+        clean("1234567@lid\u{3067}\u{3059}"),
+        "[redacted]\u{3067}\u{3059}"
+    );
+    // Emoji sequences survive.
+    let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} \u{2764}\u{FE0F}";
+    assert_eq!(clean(family), family);
+}
+
+#[test]
+fn test_chat_is_found_by_its_displayed_name() {
+    let chats = vec![crate::commands::Chat {
+        id: SqlVal::Int(1),
+        name: "Ma\u{200B}ria\u{200F}".to_string(),
+        kind: None,
+        last: 1.0,
+        n: 1,
+    }];
+    assert!(crate::commands::resolve_chat(&chats, "Maria").is_ok());
 }

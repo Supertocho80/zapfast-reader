@@ -124,8 +124,27 @@ pub fn run_with_env(raw_args: &[String], env: &EnvConfig, system_tz: Option<&str
     }
 }
 
+/// Disable core dumps and ptrace attach so a crash never writes keys or messages to disk.
+pub fn harden_process() {
+    // SAFETY: prctl(PR_SET_DUMPABLE, 0, ...) and setrlimit(RLIMIT_CORE, 0) are
+    // standard Linux syscalls with valid arguments.
+    unsafe {
+        let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        let lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let _ = libc::setrlimit(libc::RLIMIT_CORE, &lim);
+    }
+}
+
 /// Entry point for the `zapfast-reader` binary.
 pub fn run() -> ExitCode {
+    harden_process();
+    // The default panic message can quote data; keep stderr free of archive contents.
+    std::panic::set_hook(Box::new(|_| {
+        let _ = writeln!(io::stderr(), "zapfast-reader: internal error");
+    }));
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let env = EnvConfig::from_process_env();
     let system_tz = detect_system_timezone();

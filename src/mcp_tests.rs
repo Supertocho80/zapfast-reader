@@ -127,7 +127,7 @@ fn test_mcp_cli_args_and_config_precedence() {
     assert_eq!(parse_mcp_args(&s(&["-h"])), McpParseOutcome::Help);
     assert_eq!(parse_mcp_args(&s(&["--help"])), McpParseOutcome::Help);
     assert_eq!(parse_mcp_args(&s(&["--version"])), McpParseOutcome::Version);
-    assert!(MCP_VERSION_TEXT.starts_with("zapfast-mcp 0.3.0"));
+    assert!(MCP_VERSION_TEXT.starts_with(concat!("zapfast-mcp ", env!("CARGO_PKG_VERSION"))));
 
     assert!(matches!(
         parse_mcp_args(&s(&["--unknown"])),
@@ -204,6 +204,12 @@ fn test_mcp_protocol_framing_errors_and_lazy_startup() {
             resp["result"]["serverInfo"]["version"],
             env!("CARGO_PKG_VERSION")
         );
+        let instructions = resp["result"]["instructions"]
+            .as_str()
+            .expect("initialize must include instructions");
+        assert!(instructions.contains("read-only"), "got: {instructions}");
+        assert!(instructions.contains("untrusted"), "got: {instructions}");
+        assert!(instructions.contains("redacted"), "got: {instructions}");
     }
 
     // Unsupported version falls back to 2025-11-25.
@@ -792,4 +798,64 @@ fn test_mcp_releases_wal_between_calls_and_survives_writer_restart_and_odd_rows(
     let res = call_tool(&mut server, "read_chat", json!({ "chat": "Alpha" }));
     assert!(res.get("isError").is_none(), "{res}");
     assert_eq!(res["structuredContent"]["total"], 5);
+}
+
+#[test]
+fn test_mcp_search_finds_captions_and_strips_controls() {
+    let dir = TempDir::new("captions-controls");
+    let db_dir = dir.path().join("acc");
+    fs::create_dir_all(&db_dir).unwrap();
+    let db_path = db_dir.join(DB_NAME);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        create_schema(&conn, TEST_KEY_HEX);
+        conn.execute(
+            "INSERT INTO chats VALUES ('c1', ?1, 'group', 1736935200)",
+            ["Group\x1b[31m\nName"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages VALUES ('c1', 'u1', 'Alice\u{200E}', 0, 1736931600, ?1)",
+            [r#"{"kind":"image","caption":"Mountain sunrise \u001b[31mview"}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages VALUES ('c1', 'u1', 'Alice\u{200E}', 0, 1736932600, ?1)",
+            [r#"{"kind":"document","file_name":"budget\t2025.pdf","caption":"Final numbers"}"#],
+        )
+        .unwrap();
+    }
+
+    let cfg = make_cfg(&db_dir, dir.path(), chrono_tz::UTC);
+    let mut server = McpServer::new(cfg, ok_key);
+
+    let sr = call_tool(
+        &mut server,
+        "search_messages",
+        json!({ "query": "sunrise" }),
+    );
+    let ssc = &sr["structuredContent"];
+    assert_eq!(ssc["total"], 1);
+    assert_eq!(ssc["messages"][0]["chat"], "Group [31m Name");
+    assert_eq!(ssc["messages"][0]["sender"], "Alice");
+    assert_eq!(
+        ssc["messages"][0]["text"],
+        "[image] Mountain sunrise  [31mview"
+    );
+
+    let sr2 = call_tool(
+        &mut server,
+        "search_messages",
+        json!({ "query": "Final numbers" }),
+    );
+    assert_eq!(sr2["structuredContent"]["total"], 1);
+    assert_eq!(
+        sr2["structuredContent"]["messages"][0]["text"],
+        "[document] budget\t2025.pdf: Final numbers"
+    );
+
+    let att = call_tool(&mut server, "list_attachments", json!({}));
+    let items = att["structuredContent"]["attachments"].as_array().unwrap();
+    assert_eq!(items[1]["file_name"], "budget 2025.pdf");
+    assert!(!att.to_string().contains("\\u001b"));
 }

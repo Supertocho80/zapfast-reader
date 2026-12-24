@@ -116,13 +116,14 @@ pub fn get_key_hex_with_test_override(
     test_key_hex: Option<&str>,
 ) -> Result<Zeroizing<String>, KeyringError> {
     if let Some(env_key) = test_key_hex {
-        let mut z = Zeroizing::new(env_key.to_string());
-        let trimmed = z.trim().to_ascii_lowercase();
-        let valid = trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit());
-        if !valid {
+        let trimmed = env_key.trim();
+        if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(KeyringError::InvalidKeyLength);
         }
-        *z = trimmed;
+        let mut z = Zeroizing::new(String::with_capacity(trimmed.len()));
+        for b in trimmed.bytes() {
+            z.push(b.to_ascii_lowercase() as char);
+        }
         return Ok(z);
     }
     get_key_hex(account_state_dir)

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::hash::Hash;
@@ -25,13 +26,21 @@ pub fn py_lstrip(s: &str) -> &str {
 fn jid_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"[^\s\x1c-\x1f]+@(?:s\.whatsapp\.net|g\.us|lid|c\.us)").expect("valid JID_RE")
+        Regex::new(
+            r"(?i)[^\s\x1c-\x1f]+@(?:s\.whatsapp\.net|g\.us|c\.us|(?:hosted\.lid|hosted|lid)\b)|status@broadcast|[\d:._-]+@(?:hosted\.lid|hosted|lid|broadcast|newsletter|bot|call|msgr|interop)",
+        )
+        .expect("valid JID_RE")
     })
 }
 
 fn num_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\+?\d[\d\s\x1c-\x1f-]{7,}\d").expect("valid NUM_RE"))
+    RE.get_or_init(|| {
+        Regex::new(
+            r"\+\(?\d(?:[\s.()/\u{2010}-\u{2015}-]*\d){7,}|\(\+?\d{1,5}\)[\s.\u{2010}-\u{2015}-]*\d[\d\s.\u{2010}-\u{2015}-]{4,}\d|\+?\d[\d\s\x1c-\x1f\u{2010}-\u{2015}-]{7,}\d|\b\d{3}\.\d{3}\.\d{3,4}\b|\b\d{2}(?:\.\d{2}){4}\b",
+        )
+        .expect("valid NUM_RE")
+    })
 }
 
 fn safe_name_re() -> &'static Regex {
@@ -45,16 +54,137 @@ fn nd_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^\p{Nd}+$").expect("valid Nd regex"))
 }
 
-/// Redact JIDs and phone numbers before displaying any text.
+#[inline]
+fn needs_control_strip(c: char) -> bool {
+    match c {
+        '\n' | '\t' => false,
+        '\u{0000}'..='\u{001F}'
+        | '\u{007F}'..='\u{009F}'
+        | '\u{00AD}'
+        | '\u{061C}'
+        | '\u{180E}'
+        | '\u{200B}'
+        | '\u{200E}'
+        | '\u{200F}'
+        | '\u{2028}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{2069}'
+        | '\u{FEFF}' => true,
+        _ => false,
+    }
+}
+
+fn has_controls(text: &str) -> bool {
+    if text.is_ascii() {
+        text.bytes()
+            .any(|b| (b < 0x20 && b != b'\n' && b != b'\t') || b == 0x7F)
+    } else {
+        text.chars().any(needs_control_strip)
+    }
+}
+
+fn strip_controls_cow(text: &str) -> Cow<'_, str> {
+    if !has_controls(text) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\n' | '\t' => out.push(c),
+            '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}' => out.push('\n'),
+            '\u{0000}'..='\u{001F}' | '\u{007F}'..='\u{009F}' => out.push(' '),
+            '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}' => {}
+            _ => out.push(c),
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Normalize line endings, neutralize C0/DEL/C1 controls, and remove invisible/bidi evasion chars.
+pub fn strip_controls(text: &str) -> String {
+    strip_controls_cow(text).into_owned()
+}
+
+/// Redact JIDs and phone numbers without stripping control characters.
+pub fn redact(text: &str) -> String {
+    let step1 = replace_visible(jid_re(), text, "[redacted]");
+    replace_visible(num_re(), &step1, "[redacted number]").into_owned()
+}
+
+/// Invisible characters kept in the output because emoji and some scripts need them,
+/// but ignored while matching so they cannot split a phone number or JID.
+fn is_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{034F}' | '\u{200C}' | '\u{200D}' | '\u{20E3}' | '\u{FE00}'..='\u{FE0F}'
+    )
+}
+
+/// Replace matches found in `text` with ignorable characters skipped.
+fn replace_visible<'a>(re: &Regex, text: &'a str, replacement: &str) -> Cow<'a, str> {
+    if text.is_ascii() || !text.chars().any(is_ignorable) {
+        return re.replace_all(text, replacement);
+    }
+    let mut visible = String::with_capacity(text.len());
+    // For each byte of `visible`, its offset in `text`.
+    let mut offsets: Vec<usize> = Vec::with_capacity(text.len());
+    for (i, c) in text.char_indices().filter(|&(_, c)| !is_ignorable(c)) {
+        visible.push(c);
+        offsets.extend(i..i + c.len_utf8());
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for m in re.find_iter(&visible) {
+        out.push_str(&text[copied..offsets[m.start()]]);
+        out.push_str(replacement);
+        copied = offsets[m.end() - 1] + 1;
+    }
+    out.push_str(&text[copied..]);
+    Cow::Owned(out)
+}
+
+/// Strip control/evasion characters and redact JIDs and phone numbers.
 pub fn clean(text: &str) -> String {
-    let step1 = jid_re().replace_all(text, "[redacted]");
-    num_re()
-        .replace_all(&step1, "[redacted number]")
-        .into_owned()
+    let stripped = strip_controls_cow(text);
+    redact(&stripped)
+}
+
+/// Clean text and flatten newlines and tabs to spaces for single-line fields.
+pub fn clean_line(text: &str) -> String {
+    let cleaned = clean(text);
+    if cleaned.bytes().any(|b| b == b'\n' || b == b'\t') {
+        cleaned.replace(['\n', '\t'], " ")
+    } else {
+        cleaned
+    }
+}
+
+/// `norm` of the text as displayed, so names and messages match what the user sees.
+pub fn norm_visible(text: &str) -> String {
+    norm(&strip_controls_cow(text))
 }
 
 /// NFKD, drop chars with canonical_combining_class != 0, lowercase, Python strip.
 pub fn norm(text: &str) -> String {
+    if text.is_ascii() {
+        return py_strip(text).to_ascii_lowercase();
+    }
     let stripped: String = text
         .nfkd()
         .filter(|&c| canonical_combining_class(c) == 0)
@@ -137,6 +267,18 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> &str {
     }
 }
 
+/// Truncate string to at most `max_bytes` UTF-8 bytes on a char boundary.
+pub fn truncate_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Left-align `s` in a field of `width` Unicode code points.
 pub fn pad_right(s: &str, width: usize) -> String {
     let len = s.chars().count();
@@ -175,8 +317,8 @@ pub fn safe_name(text: &str) -> String {
     let trimmed = replaced.trim_matches(|c| c == ' ' || c == '.');
     let (stem, ext) = py_splitext(trimmed);
     let mut out = String::new();
-    out.push_str(truncate_chars(stem, 120));
-    out.push_str(truncate_chars(ext, 10));
+    out.push_str(truncate_bytes(truncate_chars(stem, 120), 200));
+    out.push_str(truncate_bytes(truncate_chars(ext, 10), 40));
     out
 }
 
