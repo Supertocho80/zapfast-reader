@@ -371,7 +371,7 @@ pub fn most_common<K: Eq + Hash + Clone>(items: impl IntoIterator<Item = K>) -> 
         })
         .collect();
     // Stable sort descending by count preserves first-appearance order on ties.
-    pairs.sort_by(|a, b| b.1.cmp(&a.1));
+    pairs.sort_by_key(|p| std::cmp::Reverse(p.1));
     pairs
 }
 
