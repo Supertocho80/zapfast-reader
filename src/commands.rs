@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use chrono::{DateTime, NaiveDate, TimeZone};
-use chrono_tz::Europe::Madrid;
 use chrono_tz::Tz;
 use regex::Regex;
 use rusqlite::Connection;
@@ -20,8 +19,6 @@ use crate::pytext::{
     clean, expanduser, lexical_abspath, most_common, norm, pad_left, pad_right, parse_iso_date,
     py_basename, py_isdigit, py_splitext, py_strip, safe_name, truncate_chars,
 };
-
-pub const TZ: Tz = Madrid;
 
 #[derive(Debug)]
 pub enum AppError {
@@ -51,14 +48,14 @@ pub struct MessageRow {
 
 pub fn kind_label(kind: Option<&str>) -> &str {
     match kind {
-        Some("group") => "grupo",
-        Some("direct") => "individual",
+        Some("group") => "group",
+        Some("direct") => "direct",
         Some(other) if !other.is_empty() => other,
         _ => "?",
     }
 }
 
-pub fn ts_to_madrid(ts: f64) -> Option<DateTime<Tz>> {
+pub fn ts_to_tz(ts: f64, tz: Tz) -> Option<DateTime<Tz>> {
     if !ts.is_finite() {
         return None;
     }
@@ -69,67 +66,66 @@ pub fn ts_to_madrid(ts: f64) -> Option<DateTime<Tz>> {
         secs = secs.saturating_add(1);
         nsecs = 0;
     }
-    DateTime::from_timestamp(secs, nsecs).map(|dt| dt.with_timezone(&TZ))
+    DateTime::from_timestamp(secs, nsecs).map(|dt| dt.with_timezone(&tz))
 }
 
-pub fn fmt_ts(ts: f64) -> String {
-    match ts_to_madrid(ts) {
+pub fn fmt_ts(ts: f64, tz: Tz) -> String {
+    match ts_to_tz(ts, tz) {
         Some(dt) => dt.format("%Y-%m-%d %H:%M").to_string(),
         None => "-".to_string(),
     }
 }
 
-/// Compute `(since, until)` wall-clock Unix timestamps in `Europe/Madrid`.
+/// Compute `(since, until)` wall-clock Unix timestamps in the given timezone.
 pub fn range_for_date_mode(
-    hoy: bool,
-    desde: Option<&str>,
-    today_madrid: NaiveDate,
+    today_only: bool,
+    since_arg: Option<&str>,
+    today: NaiveDate,
+    tz: Tz,
 ) -> Result<(Option<i64>, Option<i64>), String> {
-    if hoy {
-        let start_naive = today_madrid
+    if today_only {
+        let start_naive = today
             .and_hms_opt(0, 0, 0)
-            .ok_or_else(|| "fecha inválida".to_string())?;
-        let next_day = today_madrid
-            .succ_opt()
-            .ok_or_else(|| "fecha inválida".to_string())?;
+            .ok_or_else(|| "invalid date".to_string())?;
+        let next_day = today.succ_opt().ok_or_else(|| "invalid date".to_string())?;
         let end_naive = next_day
             .and_hms_opt(0, 0, 0)
-            .ok_or_else(|| "fecha inválida".to_string())?;
-        let start = TZ
+            .ok_or_else(|| "invalid date".to_string())?;
+        let start = tz
             .from_local_datetime(&start_naive)
             .earliest()
-            .ok_or_else(|| "fecha inválida".to_string())?;
-        let end = TZ
+            .ok_or_else(|| "invalid date".to_string())?;
+        let end = tz
             .from_local_datetime(&end_naive)
             .earliest()
-            .ok_or_else(|| "fecha inválida".to_string())?;
+            .ok_or_else(|| "invalid date".to_string())?;
         return Ok((Some(start.timestamp()), Some(end.timestamp())));
     }
-    if let Some(d_str) = desde
+    if let Some(d_str) = since_arg
         && !d_str.is_empty()
     {
         let d = parse_iso_date(d_str)
-            .ok_or_else(|| "--desde debe tener formato AAAA-MM-DD".to_string())?;
+            .ok_or_else(|| "--since must use YYYY-MM-DD format".to_string())?;
         let start_naive = d
             .and_hms_opt(0, 0, 0)
-            .ok_or_else(|| "--desde debe tener formato AAAA-MM-DD".to_string())?;
-        let start = TZ
+            .ok_or_else(|| "--since must use YYYY-MM-DD format".to_string())?;
+        let start = tz
             .from_local_datetime(&start_naive)
             .earliest()
-            .ok_or_else(|| "--desde debe tener formato AAAA-MM-DD".to_string())?;
+            .ok_or_else(|| "--since must use YYYY-MM-DD format".to_string())?;
         return Ok((Some(start.timestamp()), None));
     }
     Ok((None, None))
 }
 
-pub fn range_from_args(args: &Args) -> Result<(Option<i64>, Option<i64>), String> {
-    let today = chrono::Utc::now().with_timezone(&TZ).date_naive();
-    range_for_date_mode(args.hoy, args.desde.as_deref(), today)
+pub fn range_from_args(args: &Args, tz: Tz) -> Result<(Option<i64>, Option<i64>), String> {
+    let today = chrono::Utc::now().with_timezone(&tz).date_naive();
+    range_for_date_mode(args.today, args.since.as_deref(), today, tz)
 }
 
 pub fn sender_label(row: &MessageRow, names: &HashMap<SqlVal, String>) -> String {
     if row.from_me {
-        return "Yo".to_string();
+        return "Me".to_string();
     }
     let mut candidate = row
         .sender_name
@@ -141,7 +137,7 @@ pub fn sender_label(row: &MessageRow, names: &HashMap<SqlVal, String>) -> String
         candidate = names.get(&row.sender).cloned().unwrap_or_default();
     }
     if candidate.is_empty() || clean(&candidate) != candidate {
-        return "Desconocido".to_string();
+        return "Unknown".to_string();
     }
     candidate
 }
@@ -179,7 +175,7 @@ fn load_chats(conn: &Connection) -> rusqlite::Result<Vec<Chat>> {
             let name = if name_v.is_truthy() {
                 name_v.as_str_or_empty()
             } else {
-                "(sin nombre)".to_string()
+                "(no name)".to_string()
             };
             let kind = if kind_v.is_truthy() {
                 kind_v.as_opt_str()
@@ -229,7 +225,7 @@ fn load_contact_names(conn: &Connection) -> rusqlite::Result<HashMap<SqlVal, Str
     Ok(names)
 }
 
-fn resolve_chat<'a>(chats: &'a [Chat], query: &str) -> Result<&'a Chat, AppError> {
+fn resolve_chat<'a>(chats: &'a [Chat], query: &str, tz: Tz) -> Result<&'a Chat, AppError> {
     let q = norm(query);
     let exact: Vec<&Chat> = chats
         .iter()
@@ -251,47 +247,45 @@ fn resolve_chat<'a>(chats: &'a [Chat], query: &str) -> Result<&'a Chat, AppError
     }
     if candidates.is_empty() {
         return Err(AppError::Fail(format!(
-            "ningún chat contiene «{}»",
+            "no chat matches \"{}\"",
             clean(query)
         )));
     }
     let mut sorted = candidates;
     sorted.sort_by(|a, b| b.last.total_cmp(&a.last));
-    let mut msg = format!("«{}» coincide con varios chats; elige uno:\n", clean(query));
+    let mut msg = format!("\"{}\" matches multiple chats; choose one:\n", clean(query));
     for c in sorted {
         msg.push_str(&format!(
-            "  - {} ({}, {} mensajes, último {})\n",
+            "  - {} ({}, {} messages, last {})\n",
             clean(&c.name),
             kind_label(c.kind.as_deref()),
             c.n,
-            fmt_ts(c.last)
+            fmt_ts(c.last, tz)
         ));
     }
     Err(AppError::AmbiguousChat(msg))
 }
 
-/// Python slice `items[:limite]`.
-fn py_slice_prefix<T>(items: &[T], limite: i64) -> &[T] {
+/// Python-style slice `items[:limit]`.
+fn py_slice_prefix<T>(items: &[T], limit: i64) -> &[T] {
     let len = items.len();
-    let end = if limite >= 0 {
-        usize::try_from(limite).unwrap_or(usize::MAX).min(len)
+    let end = if limit >= 0 {
+        usize::try_from(limit).unwrap_or(usize::MAX).min(len)
     } else {
-        let abs = limite.unsigned_abs();
+        let abs = limit.unsigned_abs();
         let abs_usize = usize::try_from(abs).unwrap_or(usize::MAX);
         len.saturating_sub(abs_usize)
     };
     &items[..end]
 }
 
-/// Python slice `items[-limit_n:]` (where `limit_n` is already non-zero, e.g. `args.ultimos or 50`).
+/// Python-style slice `items[-limit_n:]` (where `limit_n` is non-zero).
 fn py_slice_tail<T>(items: &[T], limit_n: i64) -> &[T] {
     let len = items.len();
-    // start = -limit_n
     let start_idx = if limit_n > 0 {
         let n = usize::try_from(limit_n).unwrap_or(usize::MAX);
         len.saturating_sub(n)
     } else {
-        // -limit_n is positive: skips the first |limit_n| items.
         let n = usize::try_from(limit_n.unsigned_abs()).unwrap_or(usize::MAX);
         n.min(len)
     };
@@ -310,7 +304,7 @@ enum LoadedData {
     Chats {
         chats: Vec<Chat>,
     },
-    Adjuntos {
+    Attachments {
         chats: Vec<Chat>,
         names: HashMap<SqlVal, String>,
         chat: Option<Chat>,
@@ -321,7 +315,7 @@ enum LoadedData {
         chat: Chat,
         rows: Vec<MessageRow>,
     },
-    Buscar {
+    Search {
         chats: Vec<Chat>,
         names: HashMap<SqlVal, String>,
         rows: Vec<MessageRow>,
@@ -391,30 +385,31 @@ fn write_line(out: &mut impl Write, line: &str) -> Result<(), AppError> {
 fn print_chats(
     out: &mut impl Write,
     chats: &[Chat],
-    limite: i64,
-    grupos_only: bool,
+    limit: i64,
+    groups_only: bool,
+    tz: Tz,
 ) -> Result<(), AppError> {
     let mut rows: Vec<&Chat> = chats
         .iter()
-        .filter(|c| c.n > 0 && (!grupos_only || c.kind.as_deref() == Some("group")))
+        .filter(|c| c.n > 0 && (!groups_only || c.kind.as_deref() == Some("group")))
         .collect();
-    // Stable sort descending by last activity (matches Python list.sort(reverse=True)).
+    // Stable sort descending by last activity.
     rows.sort_by(|a, b| b.last.total_cmp(&a.last));
-    let rows = py_slice_prefix(&rows, limite);
+    let rows = py_slice_prefix(&rows, limit);
     write_line(
         out,
         &format!(
-            "{} {} {}  Último mensaje",
-            pad_right("Nombre", 34),
-            pad_right("Tipo", 11),
-            pad_left("Mensajes", 8)
+            "{} {} {}  Last message",
+            pad_right("Name", 34),
+            pad_right("Type", 11),
+            pad_left("Messages", 8)
         ),
     )?;
     for c in rows {
         let cleaned_name = clean(&c.name);
         let name = truncate_chars(&cleaned_name, 33);
         let last = if c.last != 0.0 {
-            fmt_ts(c.last)
+            fmt_ts(c.last, tz)
         } else {
             "-".to_string()
         };
@@ -437,6 +432,7 @@ fn print_messages(
     rows: &[MessageRow],
     names: &HashMap<SqlVal, String>,
     label: Option<&str>,
+    tz: Tz,
 ) -> Result<(), AppError> {
     let mut last_day: Option<String> = None;
     let prefix = match label {
@@ -444,7 +440,7 @@ fn print_messages(
         _ => String::new(),
     };
     for r in rows {
-        let dt = ts_to_madrid(r.timestamp);
+        let dt = ts_to_tz(r.timestamp, tz);
         let day = dt
             .map(|d| d.format("%Y-%m-%d").to_string())
             .unwrap_or_default();
@@ -460,7 +456,7 @@ fn print_messages(
         let cleaned = clean(&content_text(raw_text));
         let trimmed = py_strip(&cleaned);
         let text = if trimmed.is_empty() {
-            "[sin texto]".to_string()
+            "[no text]".to_string()
         } else {
             trimmed.replace('\n', "\n      ")
         };
@@ -477,7 +473,7 @@ fn makedirs_leaf_0700(dest: &Path) -> io::Result<()> {
             }
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "el destino existe y no es una carpeta",
+                "destination exists and is not a directory",
             ));
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -505,22 +501,23 @@ fn extract_attachments(
     out: &mut impl Write,
     items: &[(&MessageRow, &PyJson)],
     dest_arg: &str,
-    media_dir: &Path,
+    cache_dir: &Path,
+    tz: Tz,
 ) -> Result<(), AppError> {
     let expanded = expanduser(dest_arg);
     let dest = lexical_abspath(&expanded)
-        .map_err(|e| AppError::Fail(format!("no se pudo resolver la carpeta de destino: {e}")))?;
+        .map_err(|e| AppError::Fail(format!("could not resolve destination directory: {e}")))?;
     makedirs_leaf_0700(&dest)
-        .map_err(|e| AppError::Fail(format!("no se pudo crear la carpeta de destino: {e}")))?;
+        .map_err(|e| AppError::Fail(format!("could not create destination directory: {e}")))?;
 
-    let cache_prefix = fs::canonicalize(media_dir).ok().map(|p| {
+    let cache_prefix = fs::canonicalize(cache_dir).ok().map(|p| {
         let s = p.to_string_lossy().into_owned();
         if s.ends_with('/') { s } else { format!("{s}/") }
     });
 
     let mut copied: usize = 0;
     let mut missing: usize = 0;
-    write_line(out, &format!("\nExtrayendo en {}", dest.display()))?;
+    write_line(out, &format!("\nExtracting to {}", dest.display()))?;
 
     for (r, obj) in items {
         let src = obj
@@ -529,7 +526,7 @@ fn extract_attachments(
             .and_then(PyJson::as_str)
             .filter(|s| !s.is_empty());
 
-        let dt = ts_to_madrid(r.timestamp);
+        let dt = ts_to_tz(r.timestamp, tz);
         let dt_ymd_hm = dt
             .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_default();
@@ -542,7 +539,7 @@ fn extract_attachments(
             .filter(|v| v.is_truthy())
             .map(|v| safe_name(&v.py_str()))
             .unwrap_or_default();
-        let etiqueta = if !fn_safe.is_empty() {
+        let label = if !fn_safe.is_empty() {
             fn_safe
         } else {
             let kind_safe = obj
@@ -551,7 +548,7 @@ fn extract_attachments(
                 .map(|v| safe_name(&v.py_str()))
                 .unwrap_or_default();
             let prefix = if kind_safe.is_empty() {
-                "adjunto"
+                "attachment"
             } else {
                 &kind_safe
             };
@@ -579,13 +576,13 @@ fn extract_attachments(
                 missing += 1;
                 write_line(
                     out,
-                    &format!("  no descargado: {dt_ymd_hm}  {etiqueta}  (ábrelo en ZapFast)"),
+                    &format!("  not downloaded: {dt_ymd_hm}  {label}  (open it in ZapFast)"),
                 )?;
             }
             continue;
         };
 
-        let (stem, ext_from_label) = py_splitext(&etiqueta);
+        let (stem, ext_from_label) = py_splitext(&label);
         let real_str = real.to_string_lossy();
         let ext = if !ext_from_label.is_empty() {
             ext_from_label.to_string()
@@ -602,33 +599,35 @@ fn extract_attachments(
         }
 
         let mut fin = fs::File::open(&real)
-            .map_err(|e| AppError::Fail(format!("no se pudo leer el adjunto: {e}")))?;
+            .map_err(|e| AppError::Fail(format!("could not read attachment: {e}")))?;
         let mut fout = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&target)
-            .map_err(|e| AppError::Fail(format!("no se pudo crear el archivo de destino: {e}")))?;
+            .map_err(|e| AppError::Fail(format!("could not create destination file: {e}")))?;
         fs::set_permissions(&target, fs::Permissions::from_mode(0o600))
-            .map_err(|e| AppError::Fail(format!("no se pudieron aplicar permisos: {e}")))?;
+            .map_err(|e| AppError::Fail(format!("could not set file permissions: {e}")))?;
         io::copy(&mut fin, &mut fout)
-            .map_err(|e| AppError::Fail(format!("error al copiar el adjunto: {e}")))?;
+            .map_err(|e| AppError::Fail(format!("error copying attachment: {e}")))?;
 
         copied += 1;
         let target_str = target.to_string_lossy();
-        write_line(out, &format!("  copiado: {}", py_basename(&target_str)))?;
+        write_line(out, &format!("  copied: {}", py_basename(&target_str)))?;
     }
-    write_line(out, &format!("{copied} copiados, {missing} sin descargar."))?;
+    write_line(out, &format!("{copied} copied, {missing} not downloaded."))?;
     Ok(())
 }
 
 /// Run the requested command against `source_dir` with `key_hex`, writing output to `out`.
+#[allow(clippy::too_many_arguments)]
 pub fn run_command(
     args: &Args,
     since: Option<i64>,
     until: Option<i64>,
+    tz: Tz,
     source_dir: &Path,
-    media_dir: &Path,
+    cache_dir: &Path,
     key_hex: &Zeroizing<String>,
     out: &mut impl Write,
 ) -> Result<OpenRoute, AppError> {
@@ -641,9 +640,9 @@ pub fn run_command(
 
         let names = load_contact_names(conn)?;
 
-        if args.adjuntos {
+        if args.attachments {
             let chat = match args.chat.as_deref() {
-                Some(q) => Some(resolve_chat(&chats, q).map_err(QueryError::App)?.clone()),
+                Some(q) => Some(resolve_chat(&chats, q, tz).map_err(QueryError::App)?.clone()),
                 None => None,
             };
             let mut where_parts: Vec<String> = vec![
@@ -668,7 +667,7 @@ pub fn run_command(
                 where_parts.join(" AND ")
             );
             let rows = query_messages_with_chat(conn, &sql, &params)?;
-            return Ok(LoadedData::Adjuntos {
+            return Ok(LoadedData::Attachments {
                 chats,
                 names,
                 chat,
@@ -677,7 +676,7 @@ pub fn run_command(
         }
 
         if let Some(ref chat_q) = args.chat {
-            let chat = resolve_chat(&chats, chat_q)
+            let chat = resolve_chat(&chats, chat_q, tz)
                 .map_err(QueryError::App)?
                 .clone();
             let mut params: Vec<Value> = vec![chat.id.to_rusqlite_value()];
@@ -690,7 +689,7 @@ pub fn run_command(
                 params.push(Value::Integer(u));
                 where_parts.push(format!("timestamp < ?{}", params.len()));
             }
-            let mut limit_n = args.ultimos;
+            let mut limit_n = args.last;
             if limit_n.is_none() && since.is_none() {
                 limit_n = Some(50);
             }
@@ -715,7 +714,7 @@ pub fn run_command(
             return Ok(LoadedData::ChatMessages { names, chat, rows });
         }
 
-        // --buscar
+        // --search
         let mut where_parts: Vec<String> = vec!["content IS NOT NULL".to_string()];
         let mut params: Vec<Value> = Vec::new();
         if let Some(s) = since {
@@ -731,32 +730,33 @@ pub fn run_command(
             where_parts.join(" AND ")
         );
         let rows = query_messages_with_chat(conn, &sql, &params)?;
-        Ok(LoadedData::Buscar { chats, names, rows })
+        Ok(LoadedData::Search { chats, names, rows })
     })
     .map_err(|err| match err {
         Ok(app_err) => app_err,
-        Err(DbError::MissingArchive) => {
-            AppError::Fail("no encuentro archive.db en la carpeta de ZapFast".to_string())
-        }
+        Err(DbError::MissingArchive) => AppError::Fail(format!(
+            "archive.db not found in {}; use --state-dir or --account to select a different ZapFast state directory or account",
+            source_dir.display()
+        )),
         Err(DbError::Sqlite(msg)) | Err(DbError::Io(msg)) => AppError::Fail(msg),
     })?;
 
     // Connection is now closed; format and print everything from memory.
-    let rango_txt = if args.hoy {
-        "hoy".to_string()
-    } else if let Some(ref d) = args.desde
+    let range_label = if args.today {
+        "today".to_string()
+    } else if let Some(ref d) = args.since
         && !d.is_empty()
     {
-        format!("desde {d}")
+        format!("since {d}")
     } else {
-        "todo el historial".to_string()
+        "all history".to_string()
     };
 
     match loaded {
         LoadedData::Chats { chats } => {
-            print_chats(out, &chats, args.limite, args.grupos)?;
+            print_chats(out, &chats, args.limit, args.groups, tz)?;
         }
-        LoadedData::Adjuntos {
+        LoadedData::Attachments {
             chats,
             names,
             chat,
@@ -764,7 +764,7 @@ pub fn run_command(
         } => {
             let chat_names: HashMap<&SqlVal, &str> =
                 chats.iter().map(|c| (&c.id, c.name.as_str())).collect();
-            let nombre_filter = args.nombre.as_deref().filter(|s| !s.is_empty()).map(norm);
+            let name_filter = args.name.as_deref().filter(|s| !s.is_empty()).map(norm);
 
             let mut parsed_hits: Vec<(&MessageRow, PyJson)> = Vec::new();
             for r in &rows {
@@ -786,7 +786,7 @@ pub fn run_command(
                 if is_excluded_kind {
                     continue;
                 }
-                if let Some(ref nf) = nombre_filter {
+                if let Some(ref nf) = name_filter {
                     let fn_str = obj
                         .get("file_name")
                         .filter(|v| v.is_truthy())
@@ -799,21 +799,21 @@ pub fn run_command(
                 parsed_hits.push((r, obj));
             }
 
-            let limit_n = match args.ultimos {
+            let limit_n = match args.last {
                 Some(n) if n != 0 => n,
                 _ => 50,
             };
             let shown = py_slice_tail(&parsed_hits, limit_n);
-            let por_tipo = most_common(parsed_hits.iter().map(|(_, o)| {
+            let by_kind = most_common(parsed_hits.iter().map(|(_, o)| {
                 o.get("kind")
                     .map(PyJson::py_str)
                     .unwrap_or_else(|| "None".to_string())
             }));
-            let ambito = match chat {
+            let scope = match chat {
                 Some(ref c) => clean(&c.name),
-                None => "todos los chats".to_string(),
+                None => "all chats".to_string(),
             };
-            let tipo_summary = por_tipo
+            let kind_summary = by_kind
                 .iter()
                 .map(|(k, n)| format!("{k}: {n}"))
                 .collect::<Vec<_>>()
@@ -821,28 +821,28 @@ pub fn run_command(
             write_line(
                 out,
                 &format!(
-                    "Adjuntos — {} ({rango_txt}, {ambito}); {tipo_summary}",
+                    "Attachments — {} ({range_label}, {scope}); {kind_summary}",
                     parsed_hits.len()
                 ),
             )?;
             write_line(
                 out,
                 &format!(
-                    "Mostrando los últimos {}. Campos que no son metadatos simples se omiten.\n",
+                    "Showing the last {}. Non-scalar metadata fields are omitted.\n",
                     shown.len()
                 ),
             )?;
 
             let key_re = sensitive_key_re();
             for (r, obj) in shown {
-                let dt_str = fmt_ts(r.timestamp);
+                let dt_str = fmt_ts(r.timestamp, tz);
                 let who = clean(&sender_label(r, &names));
-                let label = clean(chat_names.get(&r.chat).copied().unwrap_or("(sin nombre)"));
+                let label = clean(chat_names.get(&r.chat).copied().unwrap_or("(no name)"));
                 let kind_str = obj
                     .get("kind")
                     .map(PyJson::py_str)
                     .unwrap_or_else(|| "None".to_string());
-                let mut partes: Vec<String> = Vec::new();
+                let mut parts: Vec<String> = Vec::new();
                 let mut keys: Vec<&str> = Vec::new();
                 if let Some(entries) = obj.as_object() {
                     for (k, v) in entries {
@@ -853,7 +853,7 @@ pub fn run_command(
                         if v.is_scalar_metadata() && !key_re.is_match(k) {
                             let v_str = v.py_str();
                             if v_str.chars().count() <= 120 {
-                                partes.push(format!("{k}={}", clean(&v_str)));
+                                parts.push(format!("{k}={}", clean(&v_str)));
                             }
                         }
                     }
@@ -863,35 +863,35 @@ pub fn run_command(
                     out,
                     &format!(
                         "{dt_str}  [{label}] {who}: {kind_str}  {}",
-                        partes.join("  ")
+                        parts.join("  ")
                     ),
                 )?;
-                write_line(out, &format!("      campos: {}", keys.join(", ")))?;
+                write_line(out, &format!("      fields: {}", keys.join(", ")))?;
             }
 
-            if let Some(ref dest_arg) = args.extraer {
+            if let Some(ref dest_arg) = args.extract {
                 let refs: Vec<(&MessageRow, &PyJson)> =
                     shown.iter().map(|(r, o)| (*r, o)).collect();
-                extract_attachments(out, &refs, dest_arg, media_dir)?;
+                extract_attachments(out, &refs, dest_arg, cache_dir, tz)?;
             }
         }
         LoadedData::ChatMessages { names, chat, rows } => {
             write_line(
                 out,
                 &format!(
-                    "{} — {} mensajes ({rango_txt})",
+                    "{} — {} messages ({range_label})",
                     clean(&chat.name),
                     rows.len()
                 ),
             )?;
             if rows.is_empty() {
-                write_line(out, "(sin mensajes en ese rango)")?;
+                write_line(out, "(no messages in this range)")?;
             } else {
-                print_messages(out, &rows, &names, None)?;
+                print_messages(out, &rows, &names, None, tz)?;
             }
         }
-        LoadedData::Buscar { chats, names, rows } => {
-            let query = args.buscar.as_deref().unwrap_or("");
+        LoadedData::Search { chats, names, rows } => {
+            let query = args.search.as_deref().unwrap_or("");
             let needle = norm(query);
             let mut hits: Vec<MessageRow> = Vec::new();
             for mut r in rows {
@@ -903,33 +903,33 @@ pub fn run_command(
             }
             let chat_names: HashMap<&SqlVal, &str> =
                 chats.iter().map(|c| (&c.id, c.name.as_str())).collect();
-            let por_chat = most_common(hits.iter().map(|r| {
+            let by_chat = most_common(hits.iter().map(|r| {
                 chat_names
                     .get(&r.chat)
                     .copied()
-                    .unwrap_or("(sin nombre)")
+                    .unwrap_or("(no name)")
                     .to_string()
             }));
             write_line(
                 out,
                 &format!(
-                    "«{}» — {} coincidencias ({rango_txt})",
+                    "\"{}\" — {} matches ({range_label})",
                     clean(query),
                     hits.len()
                 ),
             )?;
-            for (name, n) in por_chat {
+            for (name, n) in by_chat {
                 write_line(out, &format!("  · {}: {n}", clean(&name)))?;
             }
             if !hits.is_empty() {
-                let limit_n = match args.ultimos {
+                let limit_n = match args.last {
                     Some(n) if n != 0 => n,
                     _ => 20,
                 };
-                write_line(out, "\nÚltimas coincidencias:")?;
+                write_line(out, "\nLatest matches:")?;
                 for r in py_slice_tail(&hits, limit_n) {
-                    let r_label = chat_names.get(&r.chat).copied().unwrap_or("(sin nombre)");
-                    print_messages(out, std::slice::from_ref(r), &names, Some(r_label))?;
+                    let r_label = chat_names.get(&r.chat).copied().unwrap_or("(no name)");
+                    print_messages(out, std::slice::from_ref(r), &names, Some(r_label), tz)?;
                 }
             }
         }

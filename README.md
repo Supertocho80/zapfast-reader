@@ -1,107 +1,154 @@
 # zapfast-reader
 
-## Español
+Read-only command-line tool in Rust for inspecting ZapFast's SQLCipher-encrypted WhatsApp archive (`archive.db`).
 
-### Qué es
+`zapfast-reader` lists chats, reads message history, searches message text, and lists or extracts already-downloaded attachments without modifying the archive or touching your WhatsApp session credentials.
 
-`zapfast-reader` es una herramienta de línea de comandos en Rust, de solo lectura, para consultar el archivo cifrado de WhatsApp de ZapFast (`archive.db`). Es un port fiel del script original en Python, pensado para listar chats, leer mensajes, buscar texto y listar o extraer adjuntos ya descargados sin modificar los datos ni exponer información sensible.
+> **Disclaimer:** `zapfast-reader` is an unofficial, independent tool and is not affiliated with, endorsed by, or maintained by ZapFast or WhatsApp.
 
-### Requisitos
+> **Privacy note:** Everything runs locally on your machine. `zapfast-reader` makes no network requests, never writes to `archive.db`, never opens `session.db`, and redacts WhatsApp JIDs and phone numbers before printing output.
 
-- Rust (edición 2024) y Cargo.
-- Biblioteca del sistema **`libsqlcipher`** instalada con sus cabeceras y fichero `pkg-config` (`sqlcipher.pc`), enlazada dinámicamente.
-- Servicio de secretos de escritorio compatible con **Secret Service** (por ejemplo, GNOME Keyring) accesible por D-Bus y desbloqueado.
+## Requirements
 
-### Compilación
+- **OS:** Linux only.
+- **ZapFast:** installed and linked with at least one account (`archive.db` present in ZapFast's state directory).
+- **OS Keyring:** a running, unlocked Secret Service provider over D-Bus (such as GNOME Keyring or KDE Wallet with Secret Service enabled) containing ZapFast's archive key.
+- **Rust toolchain:** Rust **1.89.0 or newer** (edition 2024; required by `rusqlite` 0.44 and `secret-service` 6.0) and Cargo.
+- **SQLCipher library** (choose one of the two build options):
+  - **System `libsqlcipher` (default):** dynamically links against the system library via `pkg-config`:
+    - Arch Linux: `sudo pacman -S sqlcipher pkgconf`
+    - Debian / Ubuntu: `sudo apt install libsqlcipher-dev pkg-config`
+    - Fedora: `sudo dnf install sqlcipher-devel pkgconf-pkg-config`
+  - **Bundled build (`--no-default-features --features bundled`):** compiles SQLCipher and OpenSSL statically from vendored sources. Requires a C compiler (`gcc` or `clang`), `make`, and `perl`.
+
+## Installation
+
+1. Clone the repository:
 
 ```bash
+git clone https://github.com/Supertocho80/zapfast-reader-rs.git
+cd zapfast-reader-rs
+```
+
+2. Build the release binary:
+
+```bash
+# Using system libsqlcipher (default):
 cargo build --release
+
+# Or with statically bundled SQLCipher + OpenSSL:
+cargo build --release --no-default-features --features bundled
 ```
 
-El binario resultante se genera en `target/release/zapfast-reader`.
-
-### Uso
+3. Install to `~/.local/bin`:
 
 ```bash
-zapfast-reader --chats [--grupos] [--limite N]
-zapfast-reader --chat "nombre" [--hoy | --desde AAAA-MM-DD] [--ultimos N]
-zapfast-reader --buscar "texto" [--hoy | --desde AAAA-MM-DD] [--ultimos N]
-zapfast-reader --adjuntos [--chat "nombre"] [--nombre TEXTO] [--hoy | --desde AAAA-MM-DD] [--ultimos N]
-zapfast-reader --adjuntos --chat "nombre" --extraer CARPETA [--nombre TEXTO] [--hoy | --desde AAAA-MM-DD] [--ultimos N]
+install -Dm755 target/release/zapfast-reader ~/.local/bin/zapfast-reader
 ```
 
-Ejemplos (con nombres inventados):
+Make sure `~/.local/bin` is on your `PATH`.
+
+4. Verify it works:
 
 ```bash
-zapfast-reader --chats --grupos --limite 20
-zapfast-reader --chat "Proyecto Demo" --ultimos 30
-zapfast-reader --buscar "reunión" --desde 2025-01-15
-zapfast-reader --adjuntos --chat "Proyecto Demo" --nombre ".pdf" --extraer ~/descargas-demo
+zapfast-reader --chats --limit 5
 ```
 
-### Garantías de seguridad
-
-- **Clave solo en memoria:** la clave de 32 bytes se obtiene desde Secret Service sobre D-Bus mediante una sesión cifrada con Diffie-Hellman (criptografía en Rust puro). Nunca se desbloquea el llavero ni se lanzan diálogos interactivos, ni se invocan procesos externos.
-- **Borrado seguro en memoria:** los bytes de la clave, su representación hexadecimal y la sentencia `PRAGMA key` se limpian con `zeroize` tras su uso. La clave nunca se imprime ni aparece en argumentos, variables de entorno, archivos o mensajes de error.
-- **Sin acceso a `session.db`:** únicamente se lee `~/.local/state/zapfast/accounts/1/archive.db`.
-- **Ocultación de identificadores:** los JIDs y números de teléfono se reemplazan antes de mostrarse por pantalla; los campos sensibles de metadatos (`key`, `url`, `path`, `sha`, `hash`, `enc`, `thumb`, `token`, `jid`, `link`) se omiten.
-- **Extracción segura de adjuntos:** solo se copian ficheros regulares cuya ruta canónica esté dentro de `~/.cache/zapfast/`. La carpeta destino se crea con permisos `0700`, los ficheros con `0600` y nunca se sobrescribe un archivo existente.
-
-### Cómo se abre la base de datos
-
-1. **Ruta principal (directa, sin copia):** se abre `archive.db` mediante URI `file:<ruta>?mode=ro&readonly_shm=1` con `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NO_MUTEX`, `PRAGMA key`, `PRAGMA query_only = ON` y un `busy_timeout` breve (~500 ms). Todas las consultas se ejecutan dentro de una única transacción de lectura, se cargan los resultados en memoria y se cierra la conexión antes de imprimir.
-2. **Ruta de respaldo (copia temporal cifrada):** si la ruta directa falla con `SQLITE_CANTOPEN`, `SQLITE_BUSY` o `SQLITE_READONLY` (incluidos códigos extendidos como `READONLY_CANTINIT` o `READONLY_RECOVERY`), se copian `archive.db` y, si existen, `-wal` y `-shm` a un directorio temporal exclusivo `0700` (`zapfast-reader-*`, ficheros `0600`), se consulta la copia con `PRAGMA query_only = ON` y el directorio se elimina siempre al terminar mediante RAII (también en caso de error). Nunca se escribe una base de datos descifrada. Una clave incorrecta (`SQLITE_NOTADB`) produce un error inmediato y no activa el respaldo.
-
----
-
-## English
-
-### What it is
-
-`zapfast-reader` is a read-only Rust CLI for inspecting ZapFast's encrypted WhatsApp archive (`archive.db`). It is a byte-exact port of the original Python tool, supporting chat listings, message reading, text search, and listing or extracting already-downloaded attachments without modifying user data or exposing sensitive identifiers.
-
-### Requirements
-
-- Rust (2024 edition) and Cargo.
-- System **`libsqlcipher`** library with development headers and `pkg-config` metadata (`sqlcipher.pc`), dynamically linked.
-- A running, unlocked **Secret Service** provider (such as GNOME Keyring) reachable over D-Bus.
-
-### Build
+## Usage
 
 ```bash
-cargo build --release
+zapfast-reader --chats [--groups] [--limit N]
+zapfast-reader --chat "name" [--today | --since YYYY-MM-DD] [--last N]
+zapfast-reader --search "text" [--today | --since YYYY-MM-DD] [--last N]
+zapfast-reader --attachments [--chat "name"] [--name TEXT] [--today | --since YYYY-MM-DD] [--last N]
+zapfast-reader --attachments --chat "name" --extract DIR [--name TEXT] [--today | --since YYYY-MM-DD] [--last N]
 ```
 
-The compiled binary is written to `target/release/zapfast-reader`.
+### Options
 
-### Usage
+| Option | Description |
+| --- | --- |
+| `-h`, `--help` | Show help message and exit |
+| `--version` | Show program version and exit |
+| `--chats` | List chats ordered by recent activity |
+| `--groups` | With `--chats`: show group chats only |
+| `--limit N` | With `--chats`: maximum number of chats to show (default: `40`) |
+| `--chat NAME` | Show messages from a chat (case-insensitive, accent-insensitive partial match) |
+| `--search TEXT` | Search text across all messages |
+| `--today` | Filter to messages from today (in the configured timezone) |
+| `--since YYYY-MM-DD` | Filter to messages on or after this date (in the configured timezone) |
+| `--last N` | Show the `N` most recent matching messages (defaults: `50` for `--chat` without `--since`/`--today` and for `--attachments`; `20` for `--search`) |
+| `--attachments` | List non-text attachments with safe scalar metadata |
+| `--extract DIR` | With `--attachments` and `--chat`: copy downloaded attachments into `DIR` |
+| `--name TEXT` | With `--attachments`: only include files whose name contains `TEXT` |
+| `--account ID` | ZapFast account ID (`[A-Za-z0-9_-]+`, ASCII only) |
+| `--state-dir DIR` | ZapFast state root directory |
+| `--cache-dir DIR` | ZapFast cache root directory (allowed root for attachment extraction) |
+| `--timezone IANA` | IANA timezone name for displaying dates/times and computing `--today`/`--since` |
+
+For backwards compatibility, legacy exact-match Spanish option aliases (`--grupos`, `--limite`, `--buscar`, `--hoy`, `--desde`, `--ultimos`, `--adjuntos`, `--extraer`, `--nombre`) are also accepted.
+
+### Configuration
+
+Precedence is **CLI option > environment variable > default**. Empty environment variable values are treated as unset.
+
+| Setting | CLI option | Environment variable | Default |
+| --- | --- | --- | --- |
+| Account ID | `--account ID` | `ZAPFAST_ACCOUNT` | `1` |
+| State root | `--state-dir DIR` | `ZAPFAST_STATE_DIR` | `$XDG_STATE_HOME/zapfast` (if `XDG_STATE_HOME` is absolute), else `~/.local/state/zapfast` |
+| Archive file | *(derived)* | *(derived)* | `<state-dir>/accounts/<account>/archive.db` |
+| Cache root | `--cache-dir DIR` | `ZAPFAST_CACHE_DIR` | `$XDG_CACHE_HOME/zapfast` (if `XDG_CACHE_HOME` is absolute), else `~/.cache/zapfast` |
+| Timezone | `--timezone IANA` | `ZAPFAST_TIMEZONE` | System IANA timezone, falling back to `UTC` if unavailable |
+
+### Examples
 
 ```bash
-zapfast-reader --chats [--grupos] [--limite N]
-zapfast-reader --chat "name" [--hoy | --desde YYYY-MM-DD] [--ultimos N]
-zapfast-reader --buscar "text" [--hoy | --desde YYYY-MM-DD] [--ultimos N]
-zapfast-reader --adjuntos [--chat "name"] [--nombre TEXT] [--hoy | --desde YYYY-MM-DD] [--ultimos N]
-zapfast-reader --adjuntos --chat "name" --extraer DIR [--nombre TEXT] [--hoy | --desde YYYY-MM-DD] [--ultimos N]
+# List the 20 most recent group chats
+zapfast-reader --chats --groups --limit 20
+
+# Read the last 30 messages in a chat
+zapfast-reader --chat "Demo Project" --last 30
+
+# Search messages since a given date in a specific timezone
+zapfast-reader --search "invoice" --since 2025-01-15 --timezone Europe/London
+
+# List PDF attachments in a chat and extract downloaded files
+zapfast-reader --attachments --chat "Demo Project" --name ".pdf" --extract ~/demo-exports
+
+# Inspect a second ZapFast account
+zapfast-reader --account 2 --chats --limit 10
 ```
 
-Examples (with invented names):
+## Security guarantees
 
-```bash
-zapfast-reader --chats --grupos --limite 20
-zapfast-reader --chat "Demo Project" --ultimos 30
-zapfast-reader --buscar "meeting" --desde 2025-01-15
-zapfast-reader --adjuntos --chat "Demo Project" --nombre ".pdf" --extraer ~/demo-exports
-```
+- **In-memory key handling:** the 32-byte archive key is retrieved from Secret Service over D-Bus using a Diffie-Hellman encrypted session (pure-Rust cryptography) under service `rocks.zapfast.ZapFast` and username `archive-<sha256(canonical account state directory)>`. `zapfast-reader` never unlocks the keyring, never triggers interactive prompts, and spawns no external processes.
+- **Zeroization:** raw key bytes, the hex-encoded key, and the `PRAGMA key` statement are zeroized in memory after use. The key is never printed, logged, written to disk, or passed in command-line arguments.
+- **Never touches `session.db`:** only `<state-dir>/accounts/<account>/archive.db` (and its `-wal`/`-shm` sidecars when present) is read.
+- **Redaction:** JIDs (`@s.whatsapp.net`, `@g.us`, `@lid`, `@c.us`) and phone numbers are redacted before printing. Sensitive attachment metadata keys matching `key`, `url`, `path`, `sha`, `hash`, `enc`, `thumb`, `token`, `jid`, or `link` are omitted from output.
+- **Safe attachment extraction:** only regular files whose canonical path lies strictly inside the configured cache directory are copied. Destination directories are created with mode `0700`, copied files with mode `0600`, and existing files are never overwritten (collisions get a ` (2)`, ` (3)`, ... suffix).
 
-### Security guarantees
+## How the database is opened
 
-- **In-memory key handling:** the 32-byte archive key is fetched from Secret Service over D-Bus using a Diffie-Hellman encrypted session (pure-Rust crypto). It never unlocks the keyring, never triggers interactive prompts, and spawns no external processes.
-- **Zeroization:** raw secret bytes, the hex-encoded key, and the `PRAGMA key` statement are zeroized after use. The key is never printed and never appears in arguments, environment variables, files, or error messages.
-- **Never touches `session.db`:** only `~/.local/state/zapfast/accounts/1/archive.db` is read.
-- **Redaction:** JIDs and phone numbers are redacted before output; sensitive attachment metadata keys (`key`, `url`, `path`, `sha`, `hash`, `enc`, `thumb`, `token`, `jid`, `link`) are omitted.
-- **Safe attachment extraction:** only regular files whose canonical path lies strictly inside `~/.cache/zapfast/` are copied. Destination directories are created with mode `0700`, files with mode `0600`, and existing files are never overwritten.
+1. **Primary route (direct read-only, no copy):** `archive.db` is opened via SQLite URI `file:<path>?mode=ro&readonly_shm=1` with flags `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NO_MUTEX`, followed by `PRAGMA key`, `PRAGMA query_only = ON`, and a 500 ms `busy_timeout`. All queries execute inside a single `BEGIN DEFERRED` / `ROLLBACK` read transaction, results are collected into memory, and the connection is closed before anything is printed.
+2. **Fallback route (temporary encrypted copy):** only if the primary route fails with `CannotOpen`, `DatabaseBusy`, or `ReadOnly` (including extended read-only codes), `archive.db` and any existing `-wal` and `-shm` files are copied into a fresh exclusive `0700` temporary directory (`zapfast-reader-*`) with `0600` file permissions, queried with `PRAGMA query_only = ON`, and unconditionally deleted on drop via RAII. A decrypted database is never written to disk. A wrong key (such as `NotADatabase`) fails immediately without triggering the fallback.
 
-### How the database is opened
+## Troubleshooting
 
-1. **Primary route (direct, no copy):** opens `archive.db` via URI `file:<path>?mode=ro&readonly_shm=1` with `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NO_MUTEX`, `PRAGMA key`, `PRAGMA query_only = ON`, and a short `busy_timeout` (~500 ms). All queries run inside a single read transaction, data is loaded into memory, and the connection is closed before printing.
-2. **Fallback route (temporary encrypted copy):** only if the primary route fails with `SQLITE_CANTOPEN`, `SQLITE_BUSY`, or `SQLITE_READONLY` (including extended codes such as `READONLY_CANTINIT` or `READONLY_RECOVERY`), `archive.db` plus any existing `-wal` and `-shm` files are copied into a fresh exclusive `0700` temp directory (`zapfast-reader-*`, `0600` files), queried with `PRAGMA query_only = ON`, and always deleted on drop via RAII (including on errors). A decrypted database is never written to disk. A wrong key (`SQLITE_NOTADB`) fails immediately without triggering the fallback.
+- **`error: archive.db not found in <dir>; use --state-dir or --account to select a different ZapFast state directory or account`**
+  ZapFast's archive file was not found at the resolved path. Verify that ZapFast is installed and linked, or pass `--state-dir` / `--account` (or set `ZAPFAST_STATE_DIR` / `ZAPFAST_ACCOUNT`).
+- **`error: could not connect to the Secret Service keyring; make sure a keyring daemon is running`**
+  No Secret Service provider responded over D-Bus. Make sure your desktop keyring daemon (e.g. GNOME Keyring) is running in the current session.
+- **`error: no archive key found in the OS keyring for this account; make sure ZapFast is linked and check --state-dir / --account`**
+  The keyring entry for `rocks.zapfast.ZapFast` matching the canonical account state directory was not found. Confirm you are pointing at the exact state directory and account that ZapFast uses.
+- **`error: the OS keyring is locked; unlock it and try again`**
+  The matching keyring entry exists but is locked. Unlock your OS keyring (for example by logging into your desktop session or unlocking it in your keyring manager) and re-run the command.
+- **`error: the archive key in the OS keyring is invalid (expected 32 bytes)`**
+  The stored secret does not have the expected 32-byte length.
+- **`error: invalid account ID: only ASCII letters, digits, '_' and '-' are allowed`**
+  The `--account` option or `ZAPFAST_ACCOUNT` environment variable contains disallowed characters.
+- **`error: invalid --timezone value; expected an IANA timezone name (e.g. UTC, Europe/London)`** (or **`invalid ZAPFAST_TIMEZONE value; ...`**)
+  Use a valid IANA timezone name such as `UTC`, `Europe/London`, or `America/New_York`.
+- **`error: no chat matches "..."`** or **`"..." matches multiple chats; choose one:`**
+  Adjust the `--chat` value; use `--chats` to see the available names.
+- **`error: sqlcipher: error ...`**
+  SQLCipher returned an error opening or reading the archive (for example `NotADatabase` if the keyring key does not match the database).

@@ -45,10 +45,12 @@ fn nd_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^\p{Nd}+$").expect("valid Nd regex"))
 }
 
-/// Oculta JIDs y números de teléfono antes de mostrar cualquier texto.
+/// Redact JIDs and phone numbers before displaying any text.
 pub fn clean(text: &str) -> String {
-    let step1 = jid_re().replace_all(text, "[oculto]");
-    num_re().replace_all(&step1, "[número oculto]").into_owned()
+    let step1 = jid_re().replace_all(text, "[redacted]");
+    num_re()
+        .replace_all(&step1, "[redacted number]")
+        .into_owned()
 }
 
 /// NFKD, drop chars with canonical_combining_class != 0, lowercase, Python strip.
@@ -165,7 +167,7 @@ pub fn pad_left(s: &str, width: usize) -> String {
     }
 }
 
-/// Nombre de fichero sin rutas, caracteres raros ni números de teléfono.
+/// Sanitized filename with no path separators, unsafe characters, or phone numbers.
 pub fn safe_name(text: &str) -> String {
     let cleaned = clean(text).replace('\\', "/");
     let base = py_basename(&cleaned);
@@ -402,7 +404,7 @@ pub fn expanduser(path: &str) -> String {
     }
 }
 
-fn current_user_home() -> Option<String> {
+pub(crate) fn current_user_home() -> Option<String> {
     // SAFETY: getuid and getpwuid_r are standard POSIX calls with properly sized buffer.
     unsafe {
         let uid = libc::getuid();

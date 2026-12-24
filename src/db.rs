@@ -136,7 +136,7 @@ impl TempDirGuard {
         }
         Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "no se pudo crear el directorio temporal",
+            "could not create temporary directory",
         ))
     }
 
@@ -206,11 +206,11 @@ fn sanitize_sqlite_error(err: &rusqlite::Error) -> String {
     match err {
         rusqlite::Error::SqliteFailure(ffi_err, _) => {
             format!(
-                "sqlcipher: error {:?} (código {})",
+                "sqlcipher: error {:?} (code {})",
                 ffi_err.code, ffi_err.extended_code
             )
         }
-        _ => "sqlcipher: error al consultar la base de datos".to_string(),
+        _ => "sqlcipher: error querying the database".to_string(),
     }
 }
 

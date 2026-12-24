@@ -1,6 +1,19 @@
+use std::fmt;
+
 use crate::pytext::{py_float_repr, py_lstrip};
 
 const MAX_DEPTH: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JsonError;
+
+impl fmt::Display for JsonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid JSON")
+    }
+}
+
+impl std::error::Error for JsonError {}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PyJson {
@@ -111,17 +124,17 @@ fn py_str_repr(s: &str) -> String {
 /// - Trailing non-whitespace rejected; only JSON whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`)
 /// - Recursion depth bounded
 /// - Lone UTF-16 surrogates become U+FFFD
-pub fn parse_json(input: &str) -> Result<PyJson, ()> {
+pub fn parse_json(input: &str) -> Result<PyJson, JsonError> {
     let mut p = Parser {
         bytes: input.as_bytes(),
         pos: 0,
         depth: 0,
     };
     p.skip_ws();
-    let val = p.parse_value()?;
+    let val = p.parse_value().map_err(|()| JsonError)?;
     p.skip_ws();
     if p.pos != p.bytes.len() {
-        return Err(());
+        return Err(JsonError);
     }
     Ok(val)
 }
@@ -402,7 +415,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// El contenido viene como JSON (`{"kind":"text","text":...}`) o como texto plano.
+/// Extract readable text from message content (either JSON `{"kind":"text","text":...}` or plain text).
 pub fn content_text(raw: &str) -> String {
     if raw.is_empty() {
         return String::new();
@@ -420,7 +433,7 @@ pub fn content_text(raw: &str) -> String {
         }
         let kind_str = match obj.get("kind") {
             Some(k) if k.is_truthy() => k.py_str(),
-            _ => "mensaje".to_string(),
+            _ => "message".to_string(),
         };
         return format!("[{kind_str}]");
     }

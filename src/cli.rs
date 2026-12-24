@@ -4,92 +4,118 @@ use regex::Regex;
 
 use crate::pytext::py_strip;
 
-pub const HELP_TEXT: &str = "\
-usage: leer.py [-h] [--chats] [--grupos] [--limite LIMITE] [--chat NOMBRE]
-               [--buscar TEXTO] [--hoy | --desde AAAA-MM-DD]
-               [--ultimos ULTIMOS] [--adjuntos] [--extraer CARPETA]
-               [--nombre TEXTO]
+pub const VERSION_TEXT: &str = concat!("zapfast-reader ", env!("CARGO_PKG_VERSION"), "\n");
 
-Lector de solo lectura de ZapFast.
+pub const HELP_TEXT: &str = "\
+usage: zapfast-reader [-h] [--version] [--chats] [--groups] [--limit LIMIT]
+                      [--chat NAME] [--search TEXT]
+                      [--today | --since YYYY-MM-DD] [--last LAST]
+                      [--attachments] [--extract DIR] [--name TEXT]
+                      [--account ID] [--state-dir DIR] [--cache-dir DIR]
+                      [--timezone IANA]
+
+Read-only CLI for ZapFast's encrypted WhatsApp archive.
 
 options:
-  -h, --help          show this help message and exit
-  --chats             lista de chats por actividad reciente
-  --grupos            con --chats: solo grupos
-  --limite LIMITE     con --chats: cuántos mostrar (40)
-  --chat NOMBRE       mensajes de un chat (coincidencia parcial)
-  --buscar TEXTO      busca texto en los mensajes
-  --hoy               solo mensajes de hoy (Europe/Madrid)
-  --desde AAAA-MM-DD  desde esa fecha (Europe/Madrid)
-  --ultimos ULTIMOS   los N mensajes más recientes
-  --adjuntos          lista adjuntos (documentos, imágenes...) con sus
-                      metadatos; admite --chat, --desde/--hoy, --ultimos
-  --extraer CARPETA   con --adjuntos y --chat: copia a CARPETA los adjuntos
-                      listados que ya estén descargados
-  --nombre TEXTO      con --adjuntos: solo archivos cuyo nombre contenga TEXTO
+  -h, --help            show this help message and exit
+  --version             show program version and exit
+  --chats               list chats ordered by recent activity
+  --groups              with --chats: show groups only
+  --limit LIMIT         with --chats: maximum number of chats to show (40)
+  --chat NAME           show messages from a chat (partial match)
+  --search TEXT         search text across messages
+  --today               only messages from today
+  --since YYYY-MM-DD    only messages on or after this date
+  --last LAST           show the N most recent messages
+  --attachments         list attachments (documents, images, ...) with
+                        metadata; supports --chat, --since/--today, --last
+  --extract DIR         with --attachments and --chat: copy downloaded
+                        attachments to DIR
+  --name TEXT           with --attachments: only files whose name contains TEXT
+  --account ID          ZapFast account ID (env: ZAPFAST_ACCOUNT, default: 1)
+  --state-dir DIR       ZapFast state directory (env: ZAPFAST_STATE_DIR)
+  --cache-dir DIR       ZapFast cache directory (env: ZAPFAST_CACHE_DIR)
+  --timezone IANA       IANA timezone for dates/times (env: ZAPFAST_TIMEZONE)
 ";
 
 pub const USAGE_TEXT: &str = "\
-usage: leer.py [-h] [--chats] [--grupos] [--limite LIMITE] [--chat NOMBRE]
-               [--buscar TEXTO] [--hoy | --desde AAAA-MM-DD]
-               [--ultimos ULTIMOS] [--adjuntos] [--extraer CARPETA]
-               [--nombre TEXTO]
+usage: zapfast-reader [-h] [--version] [--chats] [--groups] [--limit LIMIT]
+                      [--chat NAME] [--search TEXT]
+                      [--today | --since YYYY-MM-DD] [--last LAST]
+                      [--attachments] [--extract DIR] [--name TEXT]
+                      [--account ID] [--state-dir DIR] [--cache-dir DIR]
+                      [--timezone IANA]
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Args {
     pub chats: bool,
-    pub grupos: bool,
-    pub limite: i64,
+    pub groups: bool,
+    pub limit: i64,
     pub chat: Option<String>,
-    pub buscar: Option<String>,
-    pub hoy: bool,
-    pub desde: Option<String>,
-    pub ultimos: Option<i64>,
-    pub adjuntos: bool,
-    pub extraer: Option<String>,
-    pub nombre: Option<String>,
+    pub search: Option<String>,
+    pub today: bool,
+    pub since: Option<String>,
+    pub last: Option<i64>,
+    pub attachments: bool,
+    pub extract: Option<String>,
+    pub name: Option<String>,
+    pub account: Option<String>,
+    pub state_dir: Option<String>,
+    pub cache_dir: Option<String>,
+    pub timezone: Option<String>,
 }
 
 impl Default for Args {
     fn default() -> Self {
         Self {
             chats: false,
-            grupos: false,
-            limite: 40,
+            groups: false,
+            limit: 40,
             chat: None,
-            buscar: None,
-            hoy: false,
-            desde: None,
-            ultimos: None,
-            adjuntos: false,
-            extraer: None,
-            nombre: None,
+            search: None,
+            today: false,
+            since: None,
+            last: None,
+            attachments: false,
+            extract: None,
+            name: None,
+            account: None,
+            state_dir: None,
+            cache_dir: None,
+            timezone: None,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum ParseOutcome {
     Args(Args),
     Help,
+    Version,
     UsageError(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OptId {
     Help,
+    Version,
     Chats,
-    Grupos,
-    Limite,
+    Groups,
+    Limit,
     Chat,
-    Buscar,
-    Hoy,
-    Desde,
-    Ultimos,
-    Adjuntos,
-    Extraer,
-    Nombre,
+    Search,
+    Today,
+    Since,
+    Last,
+    Attachments,
+    Extract,
+    Name,
+    Account,
+    StateDir,
+    CacheDir,
+    Timezone,
 }
 
 struct OptSpec {
@@ -107,21 +133,27 @@ const OPTS: &[OptSpec] = &[
         takes_value: false,
     },
     OptSpec {
+        id: OptId::Version,
+        long: "--version",
+        display: "--version",
+        takes_value: false,
+    },
+    OptSpec {
         id: OptId::Chats,
         long: "--chats",
         display: "--chats",
         takes_value: false,
     },
     OptSpec {
-        id: OptId::Grupos,
-        long: "--grupos",
-        display: "--grupos",
+        id: OptId::Groups,
+        long: "--groups",
+        display: "--groups",
         takes_value: false,
     },
     OptSpec {
-        id: OptId::Limite,
-        long: "--limite",
-        display: "--limite",
+        id: OptId::Limit,
+        long: "--limit",
+        display: "--limit",
         takes_value: true,
     },
     OptSpec {
@@ -131,47 +163,84 @@ const OPTS: &[OptSpec] = &[
         takes_value: true,
     },
     OptSpec {
-        id: OptId::Buscar,
-        long: "--buscar",
-        display: "--buscar",
+        id: OptId::Search,
+        long: "--search",
+        display: "--search",
         takes_value: true,
     },
     OptSpec {
-        id: OptId::Hoy,
-        long: "--hoy",
-        display: "--hoy",
+        id: OptId::Today,
+        long: "--today",
+        display: "--today",
         takes_value: false,
     },
     OptSpec {
-        id: OptId::Desde,
-        long: "--desde",
-        display: "--desde",
+        id: OptId::Since,
+        long: "--since",
+        display: "--since",
         takes_value: true,
     },
     OptSpec {
-        id: OptId::Ultimos,
-        long: "--ultimos",
-        display: "--ultimos",
+        id: OptId::Last,
+        long: "--last",
+        display: "--last",
         takes_value: true,
     },
     OptSpec {
-        id: OptId::Adjuntos,
-        long: "--adjuntos",
-        display: "--adjuntos",
+        id: OptId::Attachments,
+        long: "--attachments",
+        display: "--attachments",
         takes_value: false,
     },
     OptSpec {
-        id: OptId::Extraer,
-        long: "--extraer",
-        display: "--extraer",
+        id: OptId::Extract,
+        long: "--extract",
+        display: "--extract",
         takes_value: true,
     },
     OptSpec {
-        id: OptId::Nombre,
-        long: "--nombre",
-        display: "--nombre",
+        id: OptId::Name,
+        long: "--name",
+        display: "--name",
         takes_value: true,
     },
+    OptSpec {
+        id: OptId::Account,
+        long: "--account",
+        display: "--account",
+        takes_value: true,
+    },
+    OptSpec {
+        id: OptId::StateDir,
+        long: "--state-dir",
+        display: "--state-dir",
+        takes_value: true,
+    },
+    OptSpec {
+        id: OptId::CacheDir,
+        long: "--cache-dir",
+        display: "--cache-dir",
+        takes_value: true,
+    },
+    OptSpec {
+        id: OptId::Timezone,
+        long: "--timezone",
+        display: "--timezone",
+        takes_value: true,
+    },
+];
+
+/// Hidden legacy aliases: exact match only, excluded from prefix matching and help output.
+const HIDDEN_ALIASES: &[(&str, OptId)] = &[
+    ("--grupos", OptId::Groups),
+    ("--limite", OptId::Limit),
+    ("--buscar", OptId::Search),
+    ("--hoy", OptId::Today),
+    ("--desde", OptId::Since),
+    ("--ultimos", OptId::Last),
+    ("--adjuntos", OptId::Attachments),
+    ("--extraer", OptId::Extract),
+    ("--nombre", OptId::Name),
 ];
 
 fn neg_num_re() -> &'static Regex {
@@ -196,9 +265,13 @@ enum TokenClass {
 }
 
 fn resolve_long_opt(prefix: &str) -> Result<Option<OptId>, String> {
-    // Exact match wins immediately.
+    // Exact match on public options wins immediately.
     if let Some(spec) = OPTS.iter().find(|o| o.long == prefix) {
         return Ok(Some(spec.id));
+    }
+    // Exact match on hidden aliases (never participates in prefix matching or ambiguity).
+    if let Some(&(_, id)) = HIDDEN_ALIASES.iter().find(|&&(alias, _)| alias == prefix) {
+        return Ok(Some(id));
     }
     let matches: Vec<&OptSpec> = OPTS.iter().filter(|o| o.long.starts_with(prefix)).collect();
     match matches.len() {
@@ -241,7 +314,7 @@ fn classify_token(tok: &str) -> Result<TokenClass, String> {
                 is_short: false,
             });
         }
-        // Unknown long option: if it contains a space (without being a known prefix), argparse treats as 'A'.
+        // Unknown long option: if it contains a space (without being a known prefix), treat as 'A'.
         if tok.contains(' ') {
             return Ok(TokenClass::Arg);
         }
@@ -271,9 +344,9 @@ fn classify_token(tok: &str) -> Result<TokenClass, String> {
     Ok(TokenClass::UnknownOpt)
 }
 
-/// Parse Python `int(s)` (base 10): surrounding Python whitespace, optional +/-,
+/// Parse Python-style base-10 integers: surrounding whitespace, optional +/-,
 /// underscores between digits, Unicode decimal digits. Saturates to
-/// `(i64::MIN + 1)..=i64::MAX` so negation never overflows and slicing/LIMIT match Python.
+/// `(i64::MIN + 1)..=i64::MAX` so negation never overflows.
 pub fn parse_py_int(raw: &str) -> Option<i64> {
     let s = py_strip(raw);
     if s.is_empty() {
@@ -416,11 +489,10 @@ fn unicode_decimal_digit(c: char) -> Option<u8> {
 }
 
 fn format_usage_error(msg: &str) -> String {
-    format!("{USAGE_TEXT}leer.py: error: {msg}\n")
+    format!("{USAGE_TEXT}zapfast-reader: error: {msg}\n")
 }
 
-/// Parse CLI arguments (excluding argv[0]), replicating Python 3.14 `argparse`
-/// and `leer.py`'s post-parse validations.
+/// Parse CLI arguments (excluding argv[0]).
 pub fn parse_args(argv: &[String]) -> ParseOutcome {
     // Phase 1: Classify every token (detects ambiguity before anything else, handles `--`).
     let mut classes = Vec::with_capacity(argv.len());
@@ -442,8 +514,8 @@ pub fn parse_args(argv: &[String]) -> ParseOutcome {
     // Phase 2: Consume tokens left-to-right.
     let mut args = Args::default();
     let mut extras: Vec<String> = Vec::new();
-    let mut seen_hoy = false;
-    let mut seen_desde = false;
+    let mut seen_today = false;
+    let mut seen_since = false;
 
     let mut i = 0;
     while i < argv.len() {
@@ -473,8 +545,18 @@ pub fn parse_args(argv: &[String]) -> ParseOutcome {
                             spec.display, v
                         )));
                     }
-                    // For short -h (including -hh / -hfoo), HelpAction runs immediately.
+                    // For short -h (including -hh / -hfoo), help runs immediately.
                     return ParseOutcome::Help;
+                }
+
+                if id == OptId::Version {
+                    if let Some(v) = explicit {
+                        return ParseOutcome::UsageError(format_usage_error(&format!(
+                            "argument {}: ignored explicit argument '{}'",
+                            spec.display, v
+                        )));
+                    }
+                    return ParseOutcome::Version;
                 }
 
                 if !spec.takes_value {
@@ -486,17 +568,17 @@ pub fn parse_args(argv: &[String]) -> ParseOutcome {
                     }
                     match id {
                         OptId::Chats => args.chats = true,
-                        OptId::Grupos => args.grupos = true,
-                        OptId::Hoy => {
-                            if seen_desde {
+                        OptId::Groups => args.groups = true,
+                        OptId::Today => {
+                            if seen_since {
                                 return ParseOutcome::UsageError(format_usage_error(
-                                    "argument --hoy: not allowed with argument --desde",
+                                    "argument --today: not allowed with argument --since",
                                 ));
                             }
-                            seen_hoy = true;
-                            args.hoy = true;
+                            seen_today = true;
+                            args.today = true;
                         }
-                        OptId::Adjuntos => args.adjuntos = true,
+                        OptId::Attachments => args.attachments = true,
                         _ => unreachable!(),
                     }
                 } else {
@@ -514,35 +596,39 @@ pub fn parse_args(argv: &[String]) -> ParseOutcome {
                     };
 
                     match id {
-                        OptId::Limite => match parse_py_int(&val) {
-                            Some(n) => args.limite = n,
+                        OptId::Limit => match parse_py_int(&val) {
+                            Some(n) => args.limit = n,
                             None => {
                                 return ParseOutcome::UsageError(format_usage_error(&format!(
-                                    "argument --limite: invalid int value: '{val}'"
+                                    "argument --limit: invalid int value: '{val}'"
                                 )));
                             }
                         },
-                        OptId::Ultimos => match parse_py_int(&val) {
-                            Some(n) => args.ultimos = Some(n),
+                        OptId::Last => match parse_py_int(&val) {
+                            Some(n) => args.last = Some(n),
                             None => {
                                 return ParseOutcome::UsageError(format_usage_error(&format!(
-                                    "argument --ultimos: invalid int value: '{val}'"
+                                    "argument --last: invalid int value: '{val}'"
                                 )));
                             }
                         },
                         OptId::Chat => args.chat = Some(val),
-                        OptId::Buscar => args.buscar = Some(val),
-                        OptId::Desde => {
-                            if seen_hoy {
+                        OptId::Search => args.search = Some(val),
+                        OptId::Since => {
+                            if seen_today {
                                 return ParseOutcome::UsageError(format_usage_error(
-                                    "argument --desde: not allowed with argument --hoy",
+                                    "argument --since: not allowed with argument --today",
                                 ));
                             }
-                            seen_desde = true;
-                            args.desde = Some(val);
+                            seen_since = true;
+                            args.since = Some(val);
                         }
-                        OptId::Extraer => args.extraer = Some(val),
-                        OptId::Nombre => args.nombre = Some(val),
+                        OptId::Extract => args.extract = Some(val),
+                        OptId::Name => args.name = Some(val),
+                        OptId::Account => args.account = Some(val),
+                        OptId::StateDir => args.state_dir = Some(val),
+                        OptId::CacheDir => args.cache_dir = Some(val),
+                        OptId::Timezone => args.timezone = Some(val),
                         _ => unreachable!(),
                     }
                 }
@@ -558,37 +644,41 @@ pub fn parse_args(argv: &[String]) -> ParseOutcome {
         )));
     }
 
-    // Phase 4: Post-parse validations in exact Python order and truthiness.
+    // Phase 4: Post-parse validations.
     let chat_truthy = args.chat.as_deref().is_some_and(|s| !s.is_empty());
-    let buscar_truthy = args.buscar.as_deref().is_some_and(|s| !s.is_empty());
-    let nombre_truthy = args.nombre.as_deref().is_some_and(|s| !s.is_empty());
+    let search_truthy = args.search.as_deref().is_some_and(|s| !s.is_empty());
+    let name_truthy = args.name.as_deref().is_some_and(|s| !s.is_empty());
 
-    if let Some(ref extraer) = args.extraer
-        && !(args.adjuntos && chat_truthy && !py_strip(extraer).is_empty())
+    if let Some(ref extract) = args.extract
+        && !(args.attachments && chat_truthy && !py_strip(extract).is_empty())
     {
         return ParseOutcome::UsageError(format_usage_error(
-            "--extraer necesita --adjuntos, --chat y una carpeta de destino",
+            "--extract requires --attachments, --chat, and a destination directory",
         ));
     }
-    if nombre_truthy && !args.adjuntos {
-        return ParseOutcome::UsageError(format_usage_error("--nombre solo se usa con --adjuntos"));
+    if name_truthy && !args.attachments {
+        return ParseOutcome::UsageError(format_usage_error(
+            "--name can only be used with --attachments",
+        ));
     }
-    if args.adjuntos {
-        if args.chats || buscar_truthy {
+    if args.attachments {
+        if args.chats || search_truthy {
             return ParseOutcome::UsageError(format_usage_error(
-                "--adjuntos solo se combina con --chat, --hoy/--desde y --ultimos",
+                "--attachments can only be combined with --chat, --today/--since, and --last",
             ));
         }
     } else {
-        let modos = usize::from(args.chats) + usize::from(chat_truthy) + usize::from(buscar_truthy);
-        if modos != 1 {
+        let modes = usize::from(args.chats) + usize::from(chat_truthy) + usize::from(search_truthy);
+        if modes != 1 {
             return ParseOutcome::UsageError(format_usage_error(
-                "elige exactamente uno: --chats, --chat, --buscar o --adjuntos",
+                "choose exactly one: --chats, --chat, --search, or --attachments",
             ));
         }
     }
-    if args.grupos && !args.chats {
-        return ParseOutcome::UsageError(format_usage_error("--grupos solo se usa con --chats"));
+    if args.groups && !args.chats {
+        return ParseOutcome::UsageError(format_usage_error(
+            "--groups can only be used with --chats",
+        ));
     }
 
     ParseOutcome::Args(args)

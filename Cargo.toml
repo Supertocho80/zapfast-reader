@@ -1,18 +1,26 @@
 [package]
 name = "zapfast-reader"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
+description = "Read-only CLI for ZapFast's SQLCipher-encrypted WhatsApp archive"
+repository = "https://github.com/Supertocho80/zapfast-reader-rs"
+readme = "README.md"
 
 [features]
+default = ["system-sqlcipher"]
+system-sqlcipher = ["rusqlite/sqlcipher"]
+bundled = ["rusqlite/bundled-sqlcipher-vendored-openssl"]
 test-hooks = []
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 chrono-tz = "0.10"
+iana-time-zone = "0.1"
 libc = "0.2"
 regex = "1.13"
-rusqlite = { version = "0.44", features = ["sqlcipher"] }
+rusqlite = "0.44"
 secret-service = { version = "6.0", features = ["crypto-rust"] }
+sha2 = "0.10"
 unicode-normalization = "0.1"
 zeroize = "1.9"
 
