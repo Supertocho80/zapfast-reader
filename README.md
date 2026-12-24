@@ -10,13 +10,15 @@ Read-only command-line tool (`zapfast-reader`) and local stdio MCP server (`zapf
 
 > **Privacy note:** The `zapfast-reader` and `zapfast-mcp` binaries themselves make no network requests, never write to `archive.db`, never open `session.db`, and redact WhatsApp JIDs and phone numbers before returning output. However, when you use `zapfast-mcp` with an AI client, whatever the MCP tools return is sent by that client to its configured AI provider.
 
-**Contents:** [Requirements](#requirements) · [Installation](#installation) · [CLI usage](#usage-cli) · [MCP server](#mcp-server) · [Security](#security) · [Limitations](#limitations) · [Troubleshooting](#troubleshooting) · [Development](#development) · [License](#license)
+**Contents:** [Requirements](#requirements) · [Installation](#installation) · [CLI usage](#usage-cli) · [MCP server](#mcp-server) · [Security](#security) · [Limitations](#limitations) · [Troubleshooting](#troubleshooting) · [Development](#development) · [Stability](#stability) · [License](#license)
 
 ## Requirements
 
-- **OS:** Linux only.
+- **OS:** 64-bit (x86_64) Linux, or Windows 10/11.
 - **ZapFast:** installed and linked with at least one account (`archive.db` present in ZapFast's state directory).
-- **OS Keyring:** a running, unlocked Secret Service provider over D-Bus (such as GNOME Keyring or KDE Wallet with Secret Service enabled) containing ZapFast's archive key.
+- **OS keyring** holding ZapFast's archive key, which ZapFast creates by itself:
+  - **Linux:** a running, unlocked Secret Service provider over D-Bus (GNOME Keyring, or KDE Wallet with Secret Service enabled).
+  - **Windows:** Credential Manager, available in any normal desktop session.
 - **Building from source only:**
   - **Rust toolchain:** Rust **1.89.0 or newer** (edition 2024; required by `rusqlite` 0.44 and `secret-service` 6.0) and Cargo.
   - **SQLCipher library** (choose one of the two build options):
@@ -24,30 +26,66 @@ Read-only command-line tool (`zapfast-reader`) and local stdio MCP server (`zapf
       - Arch Linux: `sudo pacman -S sqlcipher pkgconf`
       - Debian / Ubuntu: `sudo apt install libsqlcipher-dev pkg-config`
       - Fedora: `sudo dnf install sqlcipher-devel pkgconf-pkg-config`
-    - **Bundled build (`--no-default-features --features bundled`):** compiles SQLCipher and OpenSSL statically from vendored sources. Requires a C compiler (`gcc` or `clang`), `make`, and `perl`.
+    - **Bundled build (`--no-default-features --features bundled`):** compiles SQLCipher and OpenSSL statically from vendored sources. This is the option for Windows.
+      - Linux: a C compiler (`gcc` or `clang`), `make`, and `perl`.
+      - Windows: Visual Studio Build Tools (C++ workload) and [Strawberry Perl](https://strawberryperl.com/).
 
 ## Installation
 
-### Option 1: Prebuilt release archive (x86_64 Linux)
+### Linux: prebuilt binaries
 
 Download the tarball and its `SHA256SUMS` file from [GitHub Releases](https://github.com/Supertocho80/zapfast-reader-rs/releases). SQLCipher and OpenSSL are statically linked; glibc 2.35 or newer is required (Ubuntu 22.04, Debian 12, Fedora 36 or later).
 
 ```bash
 # Replace VERSION with the release version
-VERSION=0.4.0
+VERSION=1.0.0
 BASE_URL="https://github.com/Supertocho80/zapfast-reader-rs/releases/download/v${VERSION}"
 ARCHIVE="zapfast-reader-${VERSION}-x86_64-linux.tar.gz"
 
 curl -fsSLO "${BASE_URL}/${ARCHIVE}"
 curl -fsSLO "${BASE_URL}/SHA256SUMS"
-sha256sum -c SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS
 
 tar -xzf "${ARCHIVE}"
 install -Dm755 "zapfast-reader-${VERSION}-x86_64-linux/zapfast-reader" ~/.local/bin/zapfast-reader
 install -Dm755 "zapfast-reader-${VERSION}-x86_64-linux/zapfast-mcp" ~/.local/bin/zapfast-mcp
 ```
 
-### Option 2: Build from source
+Make sure `~/.local/bin` is on your `PATH`, then check it with `zapfast-reader --chats --limit 5`.
+
+### Windows: prebuilt binaries
+
+Open PowerShell as your normal user (no administrator rights needed):
+
+```powershell
+# Replace the version with the release version
+$Version = "1.0.0"
+$Name = "zapfast-reader-$Version-x86_64-windows"
+$Base = "https://github.com/Supertocho80/zapfast-reader-rs/releases/download/v$Version"
+$Dest = "$env:LOCALAPPDATA\Programs\zapfast-reader"
+
+Set-Location $env:TEMP
+Invoke-WebRequest "$Base/$Name.zip" -OutFile "$Name.zip"
+Invoke-WebRequest "$Base/SHA256SUMS" -OutFile SHA256SUMS
+
+# Must print True
+(Select-String "$Name.zip" SHA256SUMS).Line.Split(" ")[0] -eq (Get-FileHash "$Name.zip").Hash
+
+Expand-Archive "$Name.zip" -DestinationPath . -Force
+New-Item -ItemType Directory -Force $Dest | Out-Null
+Copy-Item "$Name\*" $Dest -Force
+& "$Dest\zapfast-reader.exe" --chats --limit 5
+```
+
+The binaries need no other runtime. They are not code-signed, so SmartScreen or an antivirus may warn about them; check the hash above, or build from source.
+
+To run `zapfast-reader` from any folder, add it to your user `PATH` and open a new terminal:
+
+```powershell
+[Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path", "User") + ";$env:LOCALAPPDATA\Programs\zapfast-reader", "User")
+```
+
+### Build from source
 
 1. Clone the repository:
 
@@ -66,14 +104,14 @@ cargo build --release
 cargo build --release --no-default-features --features bundled
 ```
 
-3. Install both binaries to `~/.local/bin`:
+On Windows use the second command; the binaries are `target\release\zapfast-reader.exe` and `target\release\zapfast-mcp.exe`.
+
+3. Install both binaries. On Linux:
 
 ```bash
 install -Dm755 target/release/zapfast-reader ~/.local/bin/zapfast-reader
 install -Dm755 target/release/zapfast-mcp ~/.local/bin/zapfast-mcp
 ```
-
-Make sure `~/.local/bin` is on your `PATH`.
 
 4. Verify it works:
 
@@ -120,13 +158,31 @@ For backwards compatibility, legacy exact-match Spanish option aliases (`--grupo
 
 Precedence is **CLI option > environment variable > default**. Empty environment variable values are treated as unset. Both `zapfast-reader` and `zapfast-mcp` accept `--account`, `--state-dir`, `--cache-dir`, and `--timezone` with the same environment variables and precedence.
 
-| Setting | CLI option | Environment variable | Default |
-| --- | --- | --- | --- |
-| Account ID | `--account ID` | `ZAPFAST_ACCOUNT` | `1` |
-| State root | `--state-dir DIR` | `ZAPFAST_STATE_DIR` | `$XDG_STATE_HOME/zapfast` (if `XDG_STATE_HOME` is absolute), else `~/.local/state/zapfast` |
-| Archive file | *(derived)* | *(derived)* | `<state-dir>/accounts/<account>/archive.db` |
-| Cache root | `--cache-dir DIR` | `ZAPFAST_CACHE_DIR` | `$XDG_CACHE_HOME/zapfast` (if `XDG_CACHE_HOME` is absolute), else `~/.cache/zapfast` |
-| Timezone | `--timezone IANA` | `ZAPFAST_TIMEZONE` | System IANA timezone, falling back to `UTC` if unavailable |
+| Setting | CLI option | Environment variable |
+| --- | --- | --- |
+| Account ID (default `1`) | `--account ID` | `ZAPFAST_ACCOUNT` |
+| State root | `--state-dir DIR` | `ZAPFAST_STATE_DIR` |
+| Cache root | `--cache-dir DIR` | `ZAPFAST_CACHE_DIR` |
+| Timezone (default: the system's, else `UTC`) | `--timezone IANA` | `ZAPFAST_TIMEZONE` |
+
+Default directories, the same ones ZapFast uses:
+
+| | Linux | Windows |
+| --- | --- | --- |
+| State root | `$XDG_STATE_HOME/zapfast`, else `~/.local/state/zapfast` | `%LOCALAPPDATA%\paolino\zapfast\data` |
+| Cache root | `$XDG_CACHE_HOME/zapfast`, else `~/.cache/zapfast` | `%LOCALAPPDATA%\paolino\zapfast\cache` |
+
+The archive is always `<state root>/accounts/<account>/archive.db`. The portable ZIP and the installer of ZapFast for Windows use the same directories. If ZapFast runs as a Flatpak, its files are under `~/.var/app/rocks.zapfast.ZapFast/`; pass both directories (for example `--state-dir ~/.var/app/rocks.zapfast.ZapFast/.local/state/zapfast --cache-dir ~/.var/app/rocks.zapfast.ZapFast/cache/zapfast`). The Flatpak setup has not been tested.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success, including empty results |
+| `1` | Error: archive, keyring, or database problem, invalid value, or no matching chat |
+| `2` | Wrong usage, or the chat name matches several chats |
+
+Results go to stdout; errors go to stderr.
 
 ### Examples
 
@@ -195,9 +251,17 @@ claude mcp list
 claude mcp remove --scope user zapfast
 ```
 
+On Windows, in PowerShell:
+
+```powershell
+claude mcp add --scope user zapfast -- "$env:LOCALAPPDATA\Programs\zapfast-reader\zapfast-mcp.exe"
+```
+
+If Claude Code runs inside WSL it is a Linux program: it cannot use the Windows Credential Manager directly. Use Claude Code for Windows instead.
+
 ### Claude Desktop
 
-Edit `~/.config/Claude/claude_desktop_config.json` and merge the `"zapfast"` entry into your existing `"mcpServers"` object. An **absolute path** is required (replace `YOUR_USER` with your Linux username):
+Open **Settings > Developer > Edit Config** (on Linux the file is `~/.config/Claude/claude_desktop_config.json`, on Windows `%APPDATA%\Claude\claude_desktop_config.json`) and merge the `"zapfast"` entry into your existing `"mcpServers"` object. An **absolute path** is required (replace `YOUR_USER` with your Linux username):
 
 ```json
 {
@@ -214,7 +278,13 @@ Edit `~/.config/Claude/claude_desktop_config.json` and merge the `"zapfast"` ent
 }
 ```
 
-`args` and `env` are optional. Restart Claude Desktop after saving the file.
+On Windows, `command` is the path to the `.exe` with doubled backslashes:
+
+```json
+"command": "C:\\Users\\YOUR_USER\\AppData\\Local\\Programs\\zapfast-reader\\zapfast-mcp.exe"
+```
+
+`args` and `env` are optional. Quit Claude Desktop completely and start it again after saving the file. If the server does not appear on Windows, some Claude Desktop installs [read a different copy](https://github.com/anthropics/claude-code/issues/26073) of that file, under `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude\`; make the same change there.
 
 ### Other MCP clients
 
@@ -233,16 +303,16 @@ Any MCP client that supports local stdio servers can run:
 
 ## Security
 
-- **Key handling:** the 32-byte archive key is read from Secret Service over D-Bus through a Diffie-Hellman encrypted session, under service `rocks.zapfast.ZapFast` and username `archive-<sha256(canonical account state directory)>`. It is never printed, logged, written to disk, or passed as an argument. Neither binary unlocks the keyring, shows prompts, or starts other processes.
-- **Key lifetime:** this program's own copies of the key are zeroized after use. SQLCipher keeps its own copy inside an open connection: for the duration of one command in the CLI, and until the process exits in `zapfast-mcp`.
-- **No core dumps:** both binaries mark themselves non-dumpable and disable core files, so a crash does not write the key or messages to disk.
-- **Read-only:** only `archive.db` and its `-wal`/`-shm` files are opened. `session.db`, which holds the WhatsApp session, is never touched.
+- **Key handling:** the 32-byte archive key is read from the OS keyring entry that ZapFast created, with service `rocks.zapfast.ZapFast` and username `archive-<sha256(canonical account state directory)>`: on Linux from Secret Service over D-Bus, through a Diffie-Hellman encrypted session; on Windows from Credential Manager (generic credential `<username>.<service>`). It is never printed, logged, written to disk, or passed as an argument. Neither binary unlocks the keyring, shows prompts, or starts other processes.
+- **Key lifetime:** this program's own copies of the key are zeroized after use. SQLCipher keeps its own copy inside an open connection: for the duration of one command in the CLI, and in `zapfast-mcp` until the process exits on Linux or the tool call ends on Windows.
+- **No crash dumps:** on Linux both binaries mark themselves non-dumpable and disable core files. On Windows they turn off the crash dialog and exclude the heap from error reports; an administrator can still configure or take full dumps.
+- **Read-only:** only `archive.db` and its `-wal`/`-shm` files are opened, and nothing is created next to them. `session.db`, which holds the WhatsApp session, is never touched.
 - **Redaction:** WhatsApp JIDs and phone numbers in the usual formats are replaced before output. Attachment metadata whose key contains `key`, `url`, `path`, `sha`, `hash`, `enc`, `thumb`, `token`, `jid`, or `link` is omitted.
 - **Terminal safety:** control characters, escape sequences, and invisible or bidirectional formatting characters in messages and names are neutralized, so a message cannot drive your terminal or hide a number from redaction.
-- **Attachment extraction (CLI only):** only regular files whose canonical path is inside the cache directory are copied. New destination directories get mode `0700`, files get `0600`, and existing files are never overwritten (` (2)`, ` (3)`, ... is added).
+- **Attachment extraction (CLI only):** only regular files whose canonical path is inside the cache directory are copied. On Linux new destination directories get mode `0700` and files `0600`; on Windows they inherit the permissions of the parent folder. Names reserved by Windows are changed, and existing files are never overwritten (` (2)`, ` (3)`, ... is added).
 - **MCP surface:** stdio only, no network listener, four read tools, validated arguments, input lines capped at 1 MiB, and error messages without local paths.
 
-What it does **not** protect against: any program running as your user can already ask an unlocked keyring for the same key. Registering `zapfast-mcp` in an AI client gives that client access to your whole archive.
+What it does **not** protect against: any program running as your user can already ask an unlocked keyring, or Windows Credential Manager, for the same key. Registering `zapfast-mcp` in an AI client gives that client access to your whole archive.
 
 ### Installing it on another machine
 
@@ -250,21 +320,22 @@ The tool contains no key and no user-specific data. It only reads the archive of
 
 ## Limitations
 
-- Linux only; prebuilt binaries are `x86_64` only.
+- Linux and Windows only, `x86_64` only. There is no macOS or ARM build.
+- On Windows it must run in your own desktop session. Credential Manager can be unavailable over SSH, in services, or in scheduled tasks that run while you are logged out.
 - It sees only what ZapFast has stored locally. It does not download history or media.
 - It depends on ZapFast's internal database layout, which can change in any ZapFast update.
 - Redaction is pattern-based. Unusual formats, numbers under 9 characters, or numbers written in words can pass, and long numbers that are not phones (order numbers, ISO dates) can be redacted.
 - **Archived chats and chats locked in ZapFast are included.** The lock is a ZapFast interface feature, not encryption, and this tool does not apply it.
 - Audio, images, and video are not transcribed or described. Reactions, quoted messages, and edit history are not shown.
 - Chats are selected by name. Two chats with exactly the same name cannot be told apart.
-- If the process is killed during the temporary-copy fallback described below, an encrypted copy can remain in `$TMPDIR/zapfast-reader-*`. It is safe to delete.
+- If the process is killed while it reads a temporary copy (see below), that encrypted copy can remain in `zapfast-reader-*` under `$TMPDIR`, `/tmp` or `%TEMP%`. It is safe to delete.
 
 ## How the database is opened
 
-1. **Primary route (direct read-only, no copy):** `archive.db` is opened via SQLite URI `file:<path>?mode=ro&readonly_shm=1` with flags `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NO_MUTEX`, followed by `PRAGMA key`, `PRAGMA query_only = ON`, and a 500 ms `busy_timeout`.
-   - In `zapfast-reader` (CLI), all queries execute inside a single `BEGIN DEFERRED` / `ROLLBACK` read transaction, results are collected into memory, and the connection is closed before anything is printed.
-   - In `zapfast-mcp` (MCP server), the direct connection is opened lazily on the first tool call and kept open for the life of the process, running one short `BEGIN DEFERRED` / `ROLLBACK` read transaction per tool call (with no cached/un-finalized statements) so newly committed WAL messages are immediately visible and ZapFast's WAL checkpointing is not held between calls. If `archive.db`'s device/inode changes or the connection errors, the server reopens once for that call.
-2. **Fallback route (temporary encrypted copy):** only if the primary route fails with `CannotOpen`, `DatabaseBusy`, or `ReadOnly` (including extended read-only codes), `archive.db` and any existing `-wal` and `-shm` files are copied into a fresh exclusive `0700` temporary directory (`zapfast-reader-*`) with `0600` file permissions, queried with `PRAGMA query_only = ON`, and unconditionally deleted on drop via RAII. In `zapfast-mcp`, the fallback copy is used per call and never retained. A decrypted database is never written to disk. A wrong key (such as `NotADatabase`) fails immediately without triggering the fallback.
+1. **ZapFast is running (direct read, no copy):** when `archive.db-wal` and `archive.db-shm` exist, `archive.db` is opened with the SQLite URI options `mode=ro&readonly_shm=1`, followed by `PRAGMA key`, `PRAGMA query_only = ON`, and a 500 ms busy timeout. Queries run inside one short read transaction, so new messages are visible and ZapFast is not blocked.
+   - The CLI closes the connection before printing anything.
+   - `zapfast-mcp` keeps the connection open between calls on Linux, and reopens it if the file is replaced. On Windows it opens and closes it on every call, because an open file there would stop ZapFast from moving or deleting its archive.
+2. **ZapFast is closed, or the direct read is not possible (temporary encrypted copy):** `archive.db` and any `-wal` are copied to a new private temporary directory, read there, and deleted afterwards. This avoids creating files next to the archive. A decrypted database is never written to disk. A wrong key fails immediately, without a copy.
 
 ## Troubleshooting
 
@@ -272,6 +343,8 @@ The tool contains no key and no user-specific data. It only reads the archive of
   ZapFast's archive file was not found at the resolved path. Verify that ZapFast is installed and linked, or pass `--state-dir` / `--account` (or set `ZAPFAST_STATE_DIR` / `ZAPFAST_ACCOUNT`).
 - **`error: could not connect to the Secret Service keyring; make sure a keyring daemon is running`**
   No Secret Service provider responded over D-Bus. Make sure your desktop keyring daemon (e.g. GNOME Keyring) is running in the current session.
+- **`error: could not access Windows Credential Manager; ...`**
+  Run the tool from a normal terminal in your own desktop session, not over SSH or from a service.
 - **`error: no archive key found in the OS keyring for this account; make sure ZapFast is linked and check --state-dir / --account`**
   The keyring entry for `rocks.zapfast.ZapFast` matching the canonical account state directory was not found. Confirm you are pointing at the exact state directory and account that ZapFast uses.
 - **`error: the OS keyring is locked; unlock it and try again`**
@@ -285,7 +358,9 @@ The tool contains no key and no user-specific data. It only reads the archive of
 - **`error: no chat matches "..."`** or **`"..." matches multiple chats; choose one:`**
   Adjust the `--chat` value; use `--chats` to see the available names.
 - **`error: sqlcipher: error ...`**
-  SQLCipher returned an error opening or reading the archive (for example `NotADatabase` if the keyring key does not match the database).
+  SQLCipher could not open or read the archive. `NotADatabase` means the keyring key does not match it. `the archive layout is not recognized` means a ZapFast update changed its database; look for a newer `zapfast-reader`.
+- **Accents or emoji look wrong in Windows PowerShell when piping or redirecting**
+  Output is UTF-8. Run `[Console]::OutputEncoding = [Text.Encoding]::UTF8` first.
 
 ## Development
 
@@ -293,8 +368,10 @@ The tool contains no key and no user-specific data. It only reads the archive of
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test
-cargo test --features test-hooks   # adds the end-to-end MCP test
+cargo test --features test-hooks   # adds the end-to-end CLI and MCP tests
 ```
+
+On Windows add `--no-default-features --features bundled` (or `bundled,test-hooks`). CI runs everything on Linux and Windows, including a round trip through the real keyring of each system (`cargo test --test keyring_roundtrip -- --ignored`, which writes and deletes a test entry).
 
 Tests use invented data and temporary encrypted databases only. The `test-hooks` feature lets environment variables replace the keyring key and must never be enabled in an installed build.
 
@@ -304,7 +381,11 @@ After changing dependencies, regenerate the third-party notices:
 python3 scripts/third-party-licenses.py > THIRD-PARTY-LICENSES.txt
 ```
 
-To release, set the version in `Cargo.toml` and push a matching `vX.Y.Z` tag. The release workflow tests, builds, and publishes the tarball with its checksums.
+To release, set the version in `Cargo.toml` and push a matching `vX.Y.Z` tag. The release workflow tests, builds, and publishes the Linux and Windows archives with their checksums.
+
+## Stability
+
+From 1.0 this project follows semantic versioning. These do not change incompatibly without a new major version: the CLI options, environment variables and exit codes; and the MCP tool names, their arguments and the fields they return. New options, tools and fields may be added. The CLI's text output is meant for people and can change; use the MCP server for structured data. The Rust library interface is internal.
 
 ## License
 
