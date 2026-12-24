@@ -1,0 +1,22 @@
+[package]
+name = "zapfast-reader"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+test-hooks = []
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
+libc = "0.2"
+regex = "1.13"
+rusqlite = { version = "0.44", features = ["sqlcipher"] }
+secret-service = { version = "6.0", features = ["crypto-rust"] }
+unicode-normalization = "0.1"
+zeroize = "1.9"
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1
