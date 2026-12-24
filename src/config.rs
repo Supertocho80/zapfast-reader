@@ -133,14 +133,23 @@ pub fn detect_system_timezone() -> Option<String> {
     iana_time_zone::get_timezone().ok()
 }
 
-/// Resolve account, paths, and timezone from CLI args, environment, and system timezone.
+/// Common configuration options accepted by both `zapfast-reader` and `zapfast-mcp`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigOpts {
+    pub account: Option<String>,
+    pub state_dir: Option<String>,
+    pub cache_dir: Option<String>,
+    pub timezone: Option<String>,
+}
+
+/// Resolve account, paths, and timezone from configuration options, environment, and system timezone.
 /// Precedence for all settings: CLI option > environment (empty counts as unset) > default.
-pub fn resolve_config(
-    args: &Args,
+pub fn resolve_config_opts(
+    opts: &ConfigOpts,
     env: &EnvConfig,
     system_tz: Option<&str>,
 ) -> Result<ResolvedConfig, String> {
-    let account = if let Some(opt) = args.account.as_deref() {
+    let account = if let Some(opt) = opts.account.as_deref() {
         validate_account_id(opt)?;
         opt.to_string()
     } else if let Some(ev) = non_empty(env.zapfast_account.as_deref()) {
@@ -152,7 +161,7 @@ pub fn resolve_config(
 
     let home = non_empty(env.home.as_deref());
 
-    let state_root = if let Some(opt) = args.state_dir.as_deref() {
+    let state_root = if let Some(opt) = opts.state_dir.as_deref() {
         if opt.trim().is_empty() {
             return Err("--state-dir cannot be empty".to_string());
         }
@@ -174,13 +183,13 @@ pub fn resolve_config(
     #[allow(unused_mut)]
     let mut account_state_dir = state_root.join("accounts").join(&account);
     #[cfg(feature = "test-hooks")]
-    if args.state_dir.is_none()
+    if opts.state_dir.is_none()
         && let Some(test_dir) = non_empty(env.zfr_test_dir.as_deref())
     {
         account_state_dir = PathBuf::from(test_dir);
     }
 
-    let cache_dir = if let Some(opt) = args.cache_dir.as_deref() {
+    let cache_dir = if let Some(opt) = opts.cache_dir.as_deref() {
         if opt.trim().is_empty() {
             return Err("--cache-dir cannot be empty".to_string());
         }
@@ -200,7 +209,7 @@ pub fn resolve_config(
     };
 
     let timezone = resolve_timezone(
-        args.timezone.as_deref(),
+        opts.timezone.as_deref(),
         env.zapfast_timezone.as_deref(),
         system_tz,
     )?;
@@ -212,4 +221,20 @@ pub fn resolve_config(
         cache_dir,
         timezone,
     })
+}
+
+/// Resolve account, paths, and timezone from CLI args, environment, and system timezone.
+/// Precedence for all settings: CLI option > environment (empty counts as unset) > default.
+pub fn resolve_config(
+    args: &Args,
+    env: &EnvConfig,
+    system_tz: Option<&str>,
+) -> Result<ResolvedConfig, String> {
+    let opts = ConfigOpts {
+        account: args.account.clone(),
+        state_dir: args.state_dir.clone(),
+        cache_dir: args.cache_dir.clone(),
+        timezone: args.timezone.clone(),
+    };
+    resolve_config_opts(&opts, env, system_tz)
 }

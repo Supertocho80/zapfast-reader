@@ -1,0 +1,106 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build x86_64-linux (bundled)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Extract and verify version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ -z "$VERSION" ]; then
+            echo "Could not determine version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [ "$REF_TYPE" = "tag" ] && [ "$REF_NAME" != "v$VERSION" ]; then
+            echo "Tag '$REF_NAME' does not match Cargo.toml version 'v$VERSION'" >&2
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential perl
+
+      - name: Install Rust toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Run tests (bundled)
+        run: cargo test --locked --no-default-features --features bundled
+
+      - name: Run tests (bundled + test-hooks)
+        run: cargo test --locked --no-default-features --features bundled,test-hooks
+
+      - name: Build release binaries (bundled)
+        run: cargo build --release --locked --no-default-features --features bundled
+
+      - name: Package release archive and checksums
+        run: |
+          mkdir -p dist
+          ARCHIVE="zapfast-reader-${VERSION}-x86_64-linux.tar.gz"
+          STAGE="zapfast-reader-${VERSION}-x86_64-linux"
+          mkdir -p "dist/${STAGE}"
+          install -Dm755 target/release/zapfast-reader "dist/${STAGE}/zapfast-reader"
+          install -Dm755 target/release/zapfast-mcp "dist/${STAGE}/zapfast-mcp"
+          install -Dm644 README.md "dist/${STAGE}/README.md"
+          tar -C dist -czf "dist/${ARCHIVE}" "${STAGE}"
+          rm -rf "dist/${STAGE}"
+          (cd dist && sha256sum "${ARCHIVE}" > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-x86_64-linux
+          path: dist/
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-x86_64-linux
+          path: dist/
+
+      - name: Verify checksums
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/zapfast-reader-*.tar.gz dist/SHA256SUMS \
+            --verify-tag \
+            --title "$TAG" \
+            --generate-notes

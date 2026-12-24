@@ -1,6 +1,6 @@
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -8,6 +8,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use zeroize::Zeroizing;
 
+use crate::keyring::KeyringError;
 use crate::pytext::py_float_repr;
 
 pub const DB_NAME: &str = "archive.db";
@@ -246,6 +247,67 @@ fn copy_file_0600(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn open_direct_connection(
+    db_path: &Path,
+    key_hex: &Zeroizing<String>,
+) -> rusqlite::Result<Connection> {
+    let uri = format!(
+        "file:{}?mode=ro&readonly_shm=1",
+        encode_sqlite_uri_path(db_path)
+    );
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(&uri, flags)?;
+    configure_connection(&conn, key_hex)?;
+    Ok(conn)
+}
+
+fn run_copy_fallback<T, E, F>(
+    source_dir: &Path,
+    key_hex: &Zeroizing<String>,
+    f: &F,
+) -> Result<(T, OpenRoute), Result<E, DbError>>
+where
+    F: Fn(&Connection) -> Result<T, QueryError<E>>,
+{
+    let guard = TempDirGuard::create().map_err(|e| Err(DbError::Io(e.to_string())))?;
+    for suffix in ["", "-wal", "-shm"] {
+        let fname = format!("{DB_NAME}{suffix}");
+        let src = source_dir.join(&fname);
+        if src.exists() {
+            let dst = guard.path().join(&fname);
+            copy_file_0600(&src, &dst).map_err(|e| Err(DbError::Io(e.to_string())))?;
+        }
+    }
+    let copy_db = guard.path().join(DB_NAME);
+    if !copy_db.exists() {
+        return Err(Err(DbError::MissingArchive));
+    }
+
+    let copy_res: Result<T, QueryError<E>> = (|| {
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&copy_db, flags)?;
+        configure_connection(&conn, key_hex)?;
+        run_in_read_tx(&conn, f)
+    })();
+
+    // Ensure connection is dropped before guard cleans up the temp dir.
+    drop(guard);
+
+    match copy_res {
+        Ok(val) => {
+            #[cfg(feature = "test-hooks")]
+            if std::env::var("ZFR_TEST_ROUTE").as_deref() == Ok("1") {
+                eprintln!("route: copy");
+            }
+            Ok((val, OpenRoute::Copy))
+        }
+        Err(QueryError::App(app_err)) => Err(Ok(app_err)),
+        Err(QueryError::Sqlite(e)) => Err(Err(DbError::Sqlite(sanitize_sqlite_error(&e)))),
+    }
+}
+
 /// Execute all queries in a single read transaction against `source_dir/archive.db`.
 ///
 /// Primary route: direct read-only URI (`?mode=ro&readonly_shm=1`) without copying.
@@ -267,15 +329,7 @@ where
 
     // Primary route: direct read-only open with readonly_shm=1.
     let direct_res: Result<T, QueryError<E>> = (|| {
-        let uri = format!(
-            "file:{}?mode=ro&readonly_shm=1",
-            encode_sqlite_uri_path(&db_path)
-        );
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(&uri, flags)?;
-        configure_connection(&conn, key_hex)?;
+        let conn = open_direct_connection(&db_path, key_hex)?;
         run_in_read_tx(&conn, &f)
     })();
 
@@ -296,40 +350,133 @@ where
         }
     }
 
-    // Fallback route: copy encrypted files into a fresh 0700 temp dir.
-    let guard = TempDirGuard::create().map_err(|e| Err(DbError::Io(e.to_string())))?;
-    for suffix in ["", "-wal", "-shm"] {
-        let fname = format!("{DB_NAME}{suffix}");
-        let src = source_dir.join(&fname);
-        if src.exists() {
-            let dst = guard.path().join(&fname);
-            copy_file_0600(&src, &dst).map_err(|e| Err(DbError::Io(e.to_string())))?;
-        }
+    run_copy_fallback(source_dir, key_hex, &f)
+}
+
+#[derive(Debug)]
+pub enum SessionError<E> {
+    MissingArchive,
+    Keyring(KeyringError),
+    Sqlite(String),
+    Io(String),
+    App(E),
+}
+
+struct OpenDirect {
+    conn: Connection,
+    dev: u64,
+    ino: u64,
+}
+
+/// Persistent lazy read-only session over `archive.db` for the MCP server.
+///
+/// - Opens lazily on the first tool call; never caches failures or retains the key.
+/// - Keeps a direct read-only connection open between calls, running each call in a
+///   short `BEGIN DEFERRED` / `ROLLBACK` read transaction so new WAL commits are visible
+///   and ZapFast's WAL checkpointing is never blocked between calls.
+/// - Reopens (at most once per call) if `archive.db`'s `(dev, ino)` changed or if the
+///   existing connection returns a SQLite error.
+/// - If the direct route needs the encrypted temp-copy fallback, uses it per call and
+///   immediately deletes the temporary copy.
+#[derive(Default)]
+pub struct ArchiveSession {
+    direct: Option<OpenDirect>,
+}
+
+impl ArchiveSession {
+    pub fn new() -> Self {
+        Self { direct: None }
     }
-    let copy_db = guard.path().join(DB_NAME);
-    if !copy_db.exists() {
-        return Err(Err(DbError::MissingArchive));
+
+    pub fn is_connected(&self) -> bool {
+        self.direct.is_some()
     }
 
-    let copy_res: Result<T, QueryError<E>> = (|| {
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(&copy_db, flags)?;
-        configure_connection(&conn, key_hex)?;
-        run_in_read_tx(&conn, &f)
-    })();
-
-    // Ensure connection is dropped before guard cleans up the temp dir.
-    drop(guard);
-
-    match copy_res {
-        Ok(val) => {
-            #[cfg(feature = "test-hooks")]
-            if std::env::var("ZFR_TEST_ROUTE").as_deref() == Ok("1") {
-                eprintln!("route: copy");
+    pub fn execute<T, E, K, F>(
+        &mut self,
+        source_dir: &Path,
+        key_provider: K,
+        f: F,
+    ) -> Result<(T, OpenRoute), SessionError<E>>
+    where
+        K: FnOnce(&Path) -> Result<Zeroizing<String>, KeyringError>,
+        F: Fn(&Connection) -> Result<T, QueryError<E>>,
+    {
+        let db_path = source_dir.join(DB_NAME);
+        let meta = match fs::metadata(&db_path) {
+            Ok(m) => m,
+            Err(_) => {
+                self.direct = None;
+                return Err(SessionError::MissingArchive);
             }
-            Ok((val, OpenRoute::Copy))
+        };
+        let (dev, ino) = (meta.dev(), meta.ino());
+
+        // Fast path: reuse existing direct connection if (dev, ino) matches.
+        if let Some(ref open) = self.direct {
+            if open.dev == dev && open.ino == ino {
+                match run_in_read_tx(&open.conn, &f) {
+                    Ok(val) => return Ok((val, OpenRoute::Direct)),
+                    Err(QueryError::App(e)) => return Err(SessionError::App(e)),
+                    Err(QueryError::Sqlite(_)) => {
+                        // Drop broken connection and fall through to reopen once.
+                        self.direct = None;
+                    }
+                }
+            } else {
+                // File was replaced; drop stale connection before reopening.
+                self.direct = None;
+            }
         }
-        Err(QueryError::App(app_err)) => Err(Ok(app_err)),
-        Err(QueryError::Sqlite(e)) => Err(Err(DbError::Sqlite(sanitize_sqlite_error(&e)))),
+
+        // Slow path: reopen once for this call.
+        let meta = match fs::metadata(&db_path) {
+            Ok(m) => m,
+            Err(_) => return Err(SessionError::MissingArchive),
+        };
+        let (dev, ino) = (meta.dev(), meta.ino());
+
+        let key_hex = key_provider(source_dir).map_err(SessionError::Keyring)?;
+
+        let direct_open_res: Result<(Connection, Result<T, QueryError<E>>), rusqlite::Error> =
+            open_direct_connection(&db_path, &key_hex).map(|conn| {
+                let res = run_in_read_tx(&conn, &f);
+                (conn, res)
+            });
+
+        match direct_open_res {
+            Ok((conn, Ok(val))) => {
+                drop(key_hex);
+                self.direct = Some(OpenDirect { conn, dev, ino });
+                return Ok((val, OpenRoute::Direct));
+            }
+            Ok((conn, Err(QueryError::App(e)))) => {
+                drop(key_hex);
+                self.direct = Some(OpenDirect { conn, dev, ino });
+                return Err(SessionError::App(e));
+            }
+            Ok((_, Err(QueryError::Sqlite(ref e)))) if is_fallback_eligible(e) => {
+                // Fall through to per-call encrypted copy fallback.
+            }
+            Err(ref e) if is_fallback_eligible(e) => {
+                // Fall through to per-call encrypted copy fallback.
+            }
+            Ok((_, Err(QueryError::Sqlite(e)))) | Err(e) => {
+                drop(key_hex);
+                return Err(SessionError::Sqlite(sanitize_sqlite_error(&e)));
+            }
+        }
+
+        // Per-call encrypted temporary copy fallback (never retained across calls).
+        let fallback_res = run_copy_fallback(source_dir, &key_hex, &f);
+        drop(key_hex);
+
+        match fallback_res {
+            Ok((val, route)) => Ok((val, route)),
+            Err(Ok(app_err)) => Err(SessionError::App(app_err)),
+            Err(Err(DbError::MissingArchive)) => Err(SessionError::MissingArchive),
+            Err(Err(DbError::Sqlite(msg))) => Err(SessionError::Sqlite(msg)),
+            Err(Err(DbError::Io(msg))) => Err(SessionError::Io(msg)),
+        }
     }
 }

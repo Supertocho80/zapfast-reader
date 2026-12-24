@@ -5,7 +5,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use chrono::{DateTime, NaiveDate, TimeZone};
+use chrono::{DateTime, NaiveDate, Offset, SecondsFormat, TimeZone};
 use chrono_tz::Tz;
 use regex::Regex;
 use rusqlite::Connection;
@@ -25,6 +25,68 @@ pub enum AppError {
     Fail(String),
     AmbiguousChat(String),
     BrokenPipe,
+}
+
+#[derive(Debug, Clone)]
+pub enum ChatLookupError {
+    NotFound {
+        query: String,
+        candidates: Vec<Chat>,
+    },
+    Ambiguous {
+        query: String,
+        candidates: Vec<Chat>,
+    },
+}
+
+impl ChatLookupError {
+    pub fn into_cli_error(self, tz: Tz) -> AppError {
+        match self {
+            ChatLookupError::NotFound { query, .. } => {
+                AppError::Fail(format!("no chat matches \"{}\"", clean(&query)))
+            }
+            ChatLookupError::Ambiguous { query, candidates } => {
+                let mut msg = format!(
+                    "\"{}\" matches multiple chats; choose one:\n",
+                    clean(&query)
+                );
+                for c in candidates {
+                    msg.push_str(&format!(
+                        "  - {} ({}, {} messages, last {})\n",
+                        clean(&c.name),
+                        kind_label(c.kind.as_deref()),
+                        c.n,
+                        fmt_ts(c.last, tz)
+                    ));
+                }
+                AppError::AmbiguousChat(msg)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatMessagesResult {
+    pub chat: Chat,
+    pub names: HashMap<SqlVal, String>,
+    pub rows: Vec<MessageRow>,
+    pub total_matches: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchResult {
+    pub chats: Vec<Chat>,
+    pub names: HashMap<SqlVal, String>,
+    pub chat: Option<Chat>,
+    pub hits: Vec<MessageRow>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AttachmentsResult {
+    pub chats: Vec<Chat>,
+    pub names: HashMap<SqlVal, String>,
+    pub chat: Option<Chat>,
+    pub hits: Vec<(MessageRow, PyJson)>,
 }
 
 #[derive(Debug, Clone)]
@@ -66,7 +128,14 @@ pub fn ts_to_tz(ts: f64, tz: Tz) -> Option<DateTime<Tz>> {
         secs = secs.saturating_add(1);
         nsecs = 0;
     }
-    DateTime::from_timestamp(secs, nsecs).map(|dt| dt.with_timezone(&tz))
+    DateTime::from_timestamp(secs, nsecs)
+        .map(|dt| dt.with_timezone(&tz))
+        // chrono panics when formatting a local time beyond its range.
+        .filter(|dt| {
+            dt.naive_utc()
+                .checked_add_offset(dt.offset().fix())
+                .is_some()
+        })
 }
 
 pub fn fmt_ts(ts: f64, tz: Tz) -> String {
@@ -74,6 +143,77 @@ pub fn fmt_ts(ts: f64, tz: Tz) -> String {
         Some(dt) => dt.format("%Y-%m-%d %H:%M").to_string(),
         None => "-".to_string(),
     }
+}
+
+pub fn ts_to_iso8601(ts: f64, tz: Tz) -> Option<String> {
+    ts_to_tz(ts, tz).map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, false))
+}
+
+pub fn cleaned_message_text(raw: Option<&str>) -> String {
+    let raw_text = raw.unwrap_or("");
+    let cleaned = clean(&content_text(raw_text));
+    let trimmed = py_strip(&cleaned);
+    if trimmed.is_empty() {
+        "[no text]".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Canonicalize `cache_dir` into a trailing-slash prefix used to verify
+/// that attachment paths reside strictly inside the cache directory.
+pub fn cache_dir_prefix(cache_dir: &Path) -> Option<String> {
+    fs::canonicalize(cache_dir).ok().map(|p| {
+        let s = p.to_string_lossy().into_owned();
+        if s.ends_with('/') { s } else { format!("{s}/") }
+    })
+}
+
+/// If the attachment's `media.path` resolves to an existing regular file strictly
+/// inside `cache_prefix`, return its canonical path.
+pub fn attachment_downloaded_path(obj: &PyJson, cache_prefix: Option<&str>) -> Option<PathBuf> {
+    let cache_prefix = cache_prefix?;
+    let src = obj
+        .get("media")
+        .and_then(|m| m.get("path"))
+        .and_then(PyJson::as_str)
+        .filter(|s| !s.is_empty())?;
+    let real = fs::canonicalize(src).ok()?;
+    let real_str = real.to_string_lossy();
+    if !real_str.starts_with(cache_prefix) {
+        return None;
+    }
+    let meta = fs::metadata(&real).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some(real)
+}
+
+/// Return whether the attachment has a downloaded regular file strictly inside `cache_prefix`.
+pub fn is_attachment_downloaded(obj: &PyJson, cache_prefix: Option<&str>) -> bool {
+    attachment_downloaded_path(obj, cache_prefix).is_some()
+}
+
+/// Extract safe scalar metadata `(key, value)` pairs from an attachment JSON object,
+/// excluding `"kind"`, sensitive keys, non-scalar values, and values longer than 120 chars.
+pub fn safe_scalar_metadata(obj: &PyJson) -> Vec<(String, String)> {
+    let key_re = sensitive_key_re();
+    let mut out = Vec::new();
+    if let Some(entries) = obj.as_object() {
+        for (k, v) in entries {
+            if k == "kind" {
+                continue;
+            }
+            if v.is_scalar_metadata() && !key_re.is_match(k) {
+                let v_str = v.py_str();
+                if v_str.chars().count() <= 120 {
+                    out.push((k.clone(), v_str));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Compute `(since, until)` wall-clock Unix timestamps in the given timezone.
@@ -225,7 +365,7 @@ fn load_contact_names(conn: &Connection) -> rusqlite::Result<HashMap<SqlVal, Str
     Ok(names)
 }
 
-fn resolve_chat<'a>(chats: &'a [Chat], query: &str, tz: Tz) -> Result<&'a Chat, AppError> {
+pub fn resolve_chat<'a>(chats: &'a [Chat], query: &str) -> Result<&'a Chat, ChatLookupError> {
     let q = norm(query);
     let exact: Vec<&Chat> = chats
         .iter()
@@ -246,24 +386,223 @@ fn resolve_chat<'a>(chats: &'a [Chat], query: &str, tz: Tz) -> Result<&'a Chat, 
         return Ok(candidates[0]);
     }
     if candidates.is_empty() {
-        return Err(AppError::Fail(format!(
-            "no chat matches \"{}\"",
-            clean(query)
-        )));
+        let mut active: Vec<Chat> = chats.iter().filter(|c| c.n > 0).cloned().collect();
+        active.sort_by(|a, b| b.last.total_cmp(&a.last));
+        return Err(ChatLookupError::NotFound {
+            query: query.to_string(),
+            candidates: active,
+        });
     }
-    let mut sorted = candidates;
+    let mut sorted: Vec<Chat> = candidates.into_iter().cloned().collect();
     sorted.sort_by(|a, b| b.last.total_cmp(&a.last));
-    let mut msg = format!("\"{}\" matches multiple chats; choose one:\n", clean(query));
-    for c in sorted {
-        msg.push_str(&format!(
-            "  - {} ({}, {} messages, last {})\n",
-            clean(&c.name),
-            kind_label(c.kind.as_deref()),
-            c.n,
-            fmt_ts(c.last, tz)
-        ));
+    Err(ChatLookupError::Ambiguous {
+        query: query.to_string(),
+        candidates: sorted,
+    })
+}
+
+/// Shared query: list active chats (`n > 0`), optionally groups only, ordered by most recent activity.
+pub fn query_chats(conn: &Connection, groups_only: bool) -> rusqlite::Result<Vec<Chat>> {
+    let chats = load_chats(conn)?;
+    let mut rows: Vec<Chat> = chats
+        .into_iter()
+        .filter(|c| c.n > 0 && (!groups_only || c.kind.as_deref() == Some("group")))
+        .collect();
+    rows.sort_by(|a, b| b.last.total_cmp(&a.last));
+    Ok(rows)
+}
+
+/// Shared query: read messages from a resolved chat with optional time bounds and tail limit.
+pub fn query_chat_messages(
+    conn: &Connection,
+    chat_q: &str,
+    since: Option<i64>,
+    until: Option<i64>,
+    limit: Option<i64>,
+) -> Result<ChatMessagesResult, QueryError<ChatLookupError>> {
+    let chats = load_chats(conn)?;
+    let names = load_contact_names(conn)?;
+    let chat = resolve_chat(&chats, chat_q)
+        .map_err(QueryError::App)?
+        .clone();
+
+    let mut params: Vec<Value> = vec![chat.id.to_rusqlite_value()];
+    let mut where_parts: Vec<String> = vec!["chat = ?1".to_string()];
+    if let Some(s) = since {
+        params.push(Value::Integer(s));
+        where_parts.push(format!("timestamp >= ?{}", params.len()));
     }
-    Err(AppError::AmbiguousChat(msg))
+    if let Some(u) = until {
+        params.push(Value::Integer(u));
+        where_parts.push(format!("timestamp < ?{}", params.len()));
+    }
+    let where_sql = where_parts.join(" AND ");
+
+    let count_sql = format!("SELECT count(*) FROM messages WHERE {where_sql}");
+    let total_matches: i64 = conn.query_row(
+        &count_sql,
+        rusqlite::params_from_iter(params.iter()),
+        |row| row.get(0),
+    )?;
+    let total_matches = usize::try_from(total_matches).unwrap_or(0);
+
+    let is_truthy_limit = limit.is_some_and(|n| n != 0);
+    let order = if is_truthy_limit { "DESC" } else { "ASC" };
+    let limit_sql = if let Some(n) = limit
+        && n != 0
+    {
+        params.push(Value::Integer(n));
+        format!(" LIMIT ?{}", params.len())
+    } else {
+        String::new()
+    };
+    let sql = format!(
+        "SELECT sender, sender_name, from_me, timestamp, content FROM messages WHERE {where_sql} ORDER BY timestamp {order}{limit_sql}"
+    );
+    let mut rows = query_messages_for_chat(conn, &sql, &params, &chat.id)?;
+    if is_truthy_limit {
+        rows.reverse();
+    }
+    Ok(ChatMessagesResult {
+        chat,
+        names,
+        rows,
+        total_matches,
+    })
+}
+
+/// Shared query: search message text (case-insensitive, accent-insensitive substring match),
+/// optionally scoped to a single chat and/or time range.
+pub fn query_search_messages(
+    conn: &Connection,
+    query: &str,
+    chat_q: Option<&str>,
+    since: Option<i64>,
+    until: Option<i64>,
+) -> Result<SearchResult, QueryError<ChatLookupError>> {
+    let chats = load_chats(conn)?;
+    let names = load_contact_names(conn)?;
+    let chat = match chat_q {
+        Some(q) => Some(resolve_chat(&chats, q).map_err(QueryError::App)?.clone()),
+        None => None,
+    };
+
+    let mut where_parts: Vec<String> = vec!["content IS NOT NULL".to_string()];
+    let mut params: Vec<Value> = Vec::new();
+    if let Some(ref c) = chat {
+        params.push(c.id.to_rusqlite_value());
+        where_parts.push(format!("chat = ?{}", params.len()));
+    }
+    if let Some(s) = since {
+        params.push(Value::Integer(s));
+        where_parts.push(format!("timestamp >= ?{}", params.len()));
+    }
+    if let Some(u) = until {
+        params.push(Value::Integer(u));
+        where_parts.push(format!("timestamp < ?{}", params.len()));
+    }
+    let sql = format!(
+        "SELECT chat, sender, sender_name, from_me, timestamp, content FROM messages WHERE {} ORDER BY timestamp ASC",
+        where_parts.join(" AND ")
+    );
+    let rows = query_messages_with_chat(conn, &sql, &params)?;
+
+    let needle = norm(query);
+    let mut hits: Vec<MessageRow> = Vec::new();
+    for mut r in rows {
+        let text = content_text(r.content.as_deref().unwrap_or(""));
+        if !needle.is_empty() && norm(&text).contains(&needle) {
+            r.content = Some(text);
+            hits.push(r);
+        }
+    }
+
+    Ok(SearchResult {
+        chats,
+        names,
+        chat,
+        hits,
+    })
+}
+
+/// Shared query: list non-text attachments with optional chat, filename, and time filters.
+pub fn query_attachments(
+    conn: &Connection,
+    chat_q: Option<&str>,
+    name_filter: Option<&str>,
+    since: Option<i64>,
+    until: Option<i64>,
+) -> Result<AttachmentsResult, QueryError<ChatLookupError>> {
+    let chats = load_chats(conn)?;
+    let names = load_contact_names(conn)?;
+    let chat = match chat_q {
+        Some(q) => Some(resolve_chat(&chats, q).map_err(QueryError::App)?.clone()),
+        None => None,
+    };
+
+    let mut where_parts: Vec<String> = vec![
+        "content IS NOT NULL".to_string(),
+        "content LIKE '{%'".to_string(),
+    ];
+    let mut params: Vec<Value> = Vec::new();
+    if let Some(ref c) = chat {
+        params.push(c.id.to_rusqlite_value());
+        where_parts.push(format!("chat = ?{}", params.len()));
+    }
+    if let Some(s) = since {
+        params.push(Value::Integer(s));
+        where_parts.push(format!("timestamp >= ?{}", params.len()));
+    }
+    if let Some(u) = until {
+        params.push(Value::Integer(u));
+        where_parts.push(format!("timestamp < ?{}", params.len()));
+    }
+    let sql = format!(
+        "SELECT chat, sender, sender_name, from_me, timestamp, content FROM messages WHERE {} ORDER BY timestamp ASC",
+        where_parts.join(" AND ")
+    );
+    let rows = query_messages_with_chat(conn, &sql, &params)?;
+
+    let nf = name_filter.filter(|s| !s.is_empty()).map(norm);
+    let mut hits: Vec<(MessageRow, PyJson)> = Vec::new();
+    for r in rows {
+        let Some(raw) = r.content.as_deref() else {
+            continue;
+        };
+        let Ok(obj) = parse_json(raw) else {
+            continue;
+        };
+        if obj.as_object().is_none() {
+            continue;
+        }
+        let kind_val = obj.get("kind");
+        let is_excluded_kind = match kind_val {
+            None | Some(PyJson::Null) => true,
+            Some(PyJson::Str(s)) if s == "text" => true,
+            _ => false,
+        };
+        if is_excluded_kind {
+            continue;
+        }
+        if let Some(ref nf) = nf {
+            let fn_str = obj
+                .get("file_name")
+                .filter(|v| v.is_truthy())
+                .map(PyJson::py_str)
+                .unwrap_or_default();
+            if !norm(&fn_str).contains(nf) {
+                continue;
+            }
+        }
+        hits.push((r, obj));
+    }
+
+    Ok(AttachmentsResult {
+        chats,
+        names,
+        chat,
+        hits,
+    })
 }
 
 /// Python-style slice `items[:limit]`.
@@ -301,25 +640,10 @@ fn sensitive_key_re() -> &'static Regex {
 }
 
 enum LoadedData {
-    Chats {
-        chats: Vec<Chat>,
-    },
-    Attachments {
-        chats: Vec<Chat>,
-        names: HashMap<SqlVal, String>,
-        chat: Option<Chat>,
-        rows: Vec<MessageRow>,
-    },
-    ChatMessages {
-        names: HashMap<SqlVal, String>,
-        chat: Chat,
-        rows: Vec<MessageRow>,
-    },
-    Search {
-        chats: Vec<Chat>,
-        names: HashMap<SqlVal, String>,
-        rows: Vec<MessageRow>,
-    },
+    Chats(Vec<Chat>),
+    Attachments(AttachmentsResult),
+    ChatMessages(ChatMessagesResult),
+    Search(SearchResult),
 }
 
 fn query_messages_with_chat(
@@ -382,20 +706,8 @@ fn write_line(out: &mut impl Write, line: &str) -> Result<(), AppError> {
         .map_err(|_| AppError::BrokenPipe)
 }
 
-fn print_chats(
-    out: &mut impl Write,
-    chats: &[Chat],
-    limit: i64,
-    groups_only: bool,
-    tz: Tz,
-) -> Result<(), AppError> {
-    let mut rows: Vec<&Chat> = chats
-        .iter()
-        .filter(|c| c.n > 0 && (!groups_only || c.kind.as_deref() == Some("group")))
-        .collect();
-    // Stable sort descending by last activity.
-    rows.sort_by(|a, b| b.last.total_cmp(&a.last));
-    let rows = py_slice_prefix(&rows, limit);
+fn print_chats(out: &mut impl Write, chats: &[Chat], limit: i64, tz: Tz) -> Result<(), AppError> {
+    let rows = py_slice_prefix(chats, limit);
     write_line(
         out,
         &format!(
@@ -452,14 +764,7 @@ fn print_messages(
             last_day = Some(day);
         }
         let who = sender_label(r, names);
-        let raw_text = r.content.as_deref().unwrap_or("");
-        let cleaned = clean(&content_text(raw_text));
-        let trimmed = py_strip(&cleaned);
-        let text = if trimmed.is_empty() {
-            "[no text]".to_string()
-        } else {
-            trimmed.replace('\n', "\n      ")
-        };
+        let text = cleaned_message_text(r.content.as_deref()).replace('\n', "\n      ");
         write_line(out, &format!("{prefix}{hm}  {}: {text}", clean(&who)))?;
     }
     Ok(())
@@ -510,22 +815,13 @@ fn extract_attachments(
     makedirs_leaf_0700(&dest)
         .map_err(|e| AppError::Fail(format!("could not create destination directory: {e}")))?;
 
-    let cache_prefix = fs::canonicalize(cache_dir).ok().map(|p| {
-        let s = p.to_string_lossy().into_owned();
-        if s.ends_with('/') { s } else { format!("{s}/") }
-    });
+    let cache_prefix = cache_dir_prefix(cache_dir);
 
     let mut copied: usize = 0;
     let mut missing: usize = 0;
     write_line(out, &format!("\nExtracting to {}", dest.display()))?;
 
     for (r, obj) in items {
-        let src = obj
-            .get("media")
-            .and_then(|m| m.get("path"))
-            .and_then(PyJson::as_str)
-            .filter(|s| !s.is_empty());
-
         let dt = ts_to_tz(r.timestamp, tz);
         let dt_ymd_hm = dt
             .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
@@ -555,22 +851,7 @@ fn extract_attachments(
             format!("{prefix}-{dt_compact}")
         };
 
-        let valid_real: Option<PathBuf> = (|| {
-            let cache_prefix = cache_prefix.as_deref()?;
-            let src = src?;
-            let real = fs::canonicalize(src).ok()?;
-            let real_str = real.to_string_lossy();
-            if !real_str.starts_with(cache_prefix) {
-                return None;
-            }
-            let meta = fs::metadata(&real).ok()?;
-            if !meta.is_file() {
-                return None;
-            }
-            Some(real)
-        })();
-
-        let Some(real) = valid_real else {
+        let Some(real) = attachment_downloaded_path(obj, cache_prefix.as_deref()) else {
             let is_revoked = obj.get("kind").and_then(PyJson::as_str) == Some("revoked");
             if !is_revoked {
                 missing += 1;
@@ -632,105 +913,46 @@ pub fn run_command(
     out: &mut impl Write,
 ) -> Result<OpenRoute, AppError> {
     let (loaded, route) = with_archive(source_dir, key_hex, |conn| {
-        let chats = load_chats(conn)?;
-
         if args.chats {
-            return Ok(LoadedData::Chats { chats });
+            return Ok(LoadedData::Chats(query_chats(conn, args.groups)?));
         }
 
-        let names = load_contact_names(conn)?;
-
         if args.attachments {
-            let chat = match args.chat.as_deref() {
-                Some(q) => Some(resolve_chat(&chats, q, tz).map_err(QueryError::App)?.clone()),
-                None => None,
-            };
-            let mut where_parts: Vec<String> = vec![
-                "content IS NOT NULL".to_string(),
-                "content LIKE '{%'".to_string(),
-            ];
-            let mut params: Vec<Value> = Vec::new();
-            if let Some(ref c) = chat {
-                params.push(c.id.to_rusqlite_value());
-                where_parts.push(format!("chat = ?{}", params.len()));
-            }
-            if let Some(s) = since {
-                params.push(Value::Integer(s));
-                where_parts.push(format!("timestamp >= ?{}", params.len()));
-            }
-            if let Some(u) = until {
-                params.push(Value::Integer(u));
-                where_parts.push(format!("timestamp < ?{}", params.len()));
-            }
-            let sql = format!(
-                "SELECT chat, sender, sender_name, from_me, timestamp, content FROM messages WHERE {} ORDER BY timestamp ASC",
-                where_parts.join(" AND ")
-            );
-            let rows = query_messages_with_chat(conn, &sql, &params)?;
-            return Ok(LoadedData::Attachments {
-                chats,
-                names,
-                chat,
-                rows,
-            });
+            let res = query_attachments(
+                conn,
+                args.chat.as_deref(),
+                args.name.as_deref(),
+                since,
+                until,
+            )
+            .map_err(|e| match e {
+                QueryError::Sqlite(s) => QueryError::Sqlite(s),
+                QueryError::App(lookup) => QueryError::App(lookup.into_cli_error(tz)),
+            })?;
+            return Ok(LoadedData::Attachments(res));
         }
 
         if let Some(ref chat_q) = args.chat {
-            let chat = resolve_chat(&chats, chat_q, tz)
-                .map_err(QueryError::App)?
-                .clone();
-            let mut params: Vec<Value> = vec![chat.id.to_rusqlite_value()];
-            let mut where_parts: Vec<String> = vec!["chat = ?1".to_string()];
-            if let Some(s) = since {
-                params.push(Value::Integer(s));
-                where_parts.push(format!("timestamp >= ?{}", params.len()));
-            }
-            if let Some(u) = until {
-                params.push(Value::Integer(u));
-                where_parts.push(format!("timestamp < ?{}", params.len()));
-            }
             let mut limit_n = args.last;
             if limit_n.is_none() && since.is_none() {
                 limit_n = Some(50);
             }
-            let is_truthy_limit = limit_n.is_some_and(|n| n != 0);
-            let order = if is_truthy_limit { "DESC" } else { "ASC" };
-            let limit_sql = if let Some(n) = limit_n
-                && n != 0
-            {
-                params.push(Value::Integer(n));
-                format!(" LIMIT ?{}", params.len())
-            } else {
-                String::new()
-            };
-            let sql = format!(
-                "SELECT sender, sender_name, from_me, timestamp, content FROM messages WHERE {} ORDER BY timestamp {order}{limit_sql}",
-                where_parts.join(" AND ")
-            );
-            let mut rows = query_messages_for_chat(conn, &sql, &params, &chat.id)?;
-            if is_truthy_limit {
-                rows.reverse();
-            }
-            return Ok(LoadedData::ChatMessages { names, chat, rows });
+            let res = query_chat_messages(conn, chat_q, since, until, limit_n).map_err(|e| {
+                match e {
+                    QueryError::Sqlite(s) => QueryError::Sqlite(s),
+                    QueryError::App(lookup) => QueryError::App(lookup.into_cli_error(tz)),
+                }
+            })?;
+            return Ok(LoadedData::ChatMessages(res));
         }
 
         // --search
-        let mut where_parts: Vec<String> = vec!["content IS NOT NULL".to_string()];
-        let mut params: Vec<Value> = Vec::new();
-        if let Some(s) = since {
-            params.push(Value::Integer(s));
-            where_parts.push(format!("timestamp >= ?{}", params.len()));
-        }
-        if let Some(u) = until {
-            params.push(Value::Integer(u));
-            where_parts.push(format!("timestamp < ?{}", params.len()));
-        }
-        let sql = format!(
-            "SELECT chat, sender, sender_name, from_me, timestamp, content FROM messages WHERE {} ORDER BY timestamp ASC",
-            where_parts.join(" AND ")
-        );
-        let rows = query_messages_with_chat(conn, &sql, &params)?;
-        Ok(LoadedData::Search { chats, names, rows })
+        let query = args.search.as_deref().unwrap_or("");
+        let res = query_search_messages(conn, query, None, since, until).map_err(|e| match e {
+            QueryError::Sqlite(s) => QueryError::Sqlite(s),
+            QueryError::App(lookup) => QueryError::App(lookup.into_cli_error(tz)),
+        })?;
+        Ok(LoadedData::Search(res))
     })
     .map_err(|err| match err {
         Ok(app_err) => app_err,
@@ -753,51 +975,17 @@ pub fn run_command(
     };
 
     match loaded {
-        LoadedData::Chats { chats } => {
-            print_chats(out, &chats, args.limit, args.groups, tz)?;
+        LoadedData::Chats(chats) => {
+            print_chats(out, &chats, args.limit, tz)?;
         }
-        LoadedData::Attachments {
+        LoadedData::Attachments(AttachmentsResult {
             chats,
             names,
             chat,
-            rows,
-        } => {
+            hits: parsed_hits,
+        }) => {
             let chat_names: HashMap<&SqlVal, &str> =
                 chats.iter().map(|c| (&c.id, c.name.as_str())).collect();
-            let name_filter = args.name.as_deref().filter(|s| !s.is_empty()).map(norm);
-
-            let mut parsed_hits: Vec<(&MessageRow, PyJson)> = Vec::new();
-            for r in &rows {
-                let Some(raw) = r.content.as_deref() else {
-                    continue;
-                };
-                let Ok(obj) = parse_json(raw) else {
-                    continue;
-                };
-                if obj.as_object().is_none() {
-                    continue;
-                }
-                let kind_val = obj.get("kind");
-                let is_excluded_kind = match kind_val {
-                    None | Some(PyJson::Null) => true,
-                    Some(PyJson::Str(s)) if s == "text" => true,
-                    _ => false,
-                };
-                if is_excluded_kind {
-                    continue;
-                }
-                if let Some(ref nf) = name_filter {
-                    let fn_str = obj
-                        .get("file_name")
-                        .filter(|v| v.is_truthy())
-                        .map(PyJson::py_str)
-                        .unwrap_or_default();
-                    if !norm(&fn_str).contains(nf) {
-                        continue;
-                    }
-                }
-                parsed_hits.push((r, obj));
-            }
 
             let limit_n = match args.last {
                 Some(n) if n != 0 => n,
@@ -833,7 +1021,6 @@ pub fn run_command(
                 ),
             )?;
 
-            let key_re = sensitive_key_re();
             for (r, obj) in shown {
                 let dt_str = fmt_ts(r.timestamp, tz);
                 let who = clean(&sender_label(r, &names));
@@ -842,22 +1029,14 @@ pub fn run_command(
                     .get("kind")
                     .map(PyJson::py_str)
                     .unwrap_or_else(|| "None".to_string());
-                let mut parts: Vec<String> = Vec::new();
-                let mut keys: Vec<&str> = Vec::new();
-                if let Some(entries) = obj.as_object() {
-                    for (k, v) in entries {
-                        keys.push(k.as_str());
-                        if k == "kind" {
-                            continue;
-                        }
-                        if v.is_scalar_metadata() && !key_re.is_match(k) {
-                            let v_str = v.py_str();
-                            if v_str.chars().count() <= 120 {
-                                parts.push(format!("{k}={}", clean(&v_str)));
-                            }
-                        }
-                    }
-                }
+                let parts: Vec<String> = safe_scalar_metadata(obj)
+                    .into_iter()
+                    .map(|(k, v_str)| format!("{k}={}", clean(&v_str)))
+                    .collect();
+                let mut keys: Vec<&str> = obj
+                    .as_object()
+                    .map(|entries| entries.iter().map(|(k, _)| k.as_str()).collect())
+                    .unwrap_or_default();
                 keys.sort();
                 write_line(
                     out,
@@ -870,12 +1049,13 @@ pub fn run_command(
             }
 
             if let Some(ref dest_arg) = args.extract {
-                let refs: Vec<(&MessageRow, &PyJson)> =
-                    shown.iter().map(|(r, o)| (*r, o)).collect();
+                let refs: Vec<(&MessageRow, &PyJson)> = shown.iter().map(|(r, o)| (r, o)).collect();
                 extract_attachments(out, &refs, dest_arg, cache_dir, tz)?;
             }
         }
-        LoadedData::ChatMessages { names, chat, rows } => {
+        LoadedData::ChatMessages(ChatMessagesResult {
+            names, chat, rows, ..
+        }) => {
             write_line(
                 out,
                 &format!(
@@ -890,17 +1070,10 @@ pub fn run_command(
                 print_messages(out, &rows, &names, None, tz)?;
             }
         }
-        LoadedData::Search { chats, names, rows } => {
+        LoadedData::Search(SearchResult {
+            chats, names, hits, ..
+        }) => {
             let query = args.search.as_deref().unwrap_or("");
-            let needle = norm(query);
-            let mut hits: Vec<MessageRow> = Vec::new();
-            for mut r in rows {
-                let text = content_text(r.content.as_deref().unwrap_or(""));
-                if !needle.is_empty() && norm(&text).contains(&needle) {
-                    r.content = Some(text);
-                    hits.push(r);
-                }
-            }
             let chat_names: HashMap<&SqlVal, &str> =
                 chats.iter().map(|c| (&c.id, c.name.as_str())).collect();
             let by_chat = most_common(hits.iter().map(|r| {

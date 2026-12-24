@@ -1,8 +1,8 @@
 [package]
 name = "zapfast-reader"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
-description = "Read-only CLI for ZapFast's SQLCipher-encrypted WhatsApp archive"
+description = "Read-only CLI and MCP server for ZapFast's SQLCipher-encrypted WhatsApp archive"
 repository = "https://github.com/Supertocho80/zapfast-reader-rs"
 readme = "README.md"
 
@@ -20,6 +20,8 @@ libc = "0.2"
 regex = "1.13"
 rusqlite = "0.44"
 secret-service = { version = "6.0", features = ["crypto-rust"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 sha2 = "0.10"
 unicode-normalization = "0.1"
 zeroize = "1.9"

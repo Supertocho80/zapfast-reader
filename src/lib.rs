@@ -7,8 +7,11 @@ pub mod config;
 pub mod db;
 pub mod json;
 pub mod keyring;
+pub mod mcp;
 pub mod pytext;
 
+#[cfg(test)]
+mod mcp_tests;
 #[cfg(test)]
 mod tests;
 
