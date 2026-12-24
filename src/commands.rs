@@ -1,7 +1,6 @@
 use std::collections::HashMap;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -15,10 +14,11 @@ use zeroize::Zeroizing;
 use crate::cli::Args;
 use crate::db::{DbError, OpenRoute, QueryError, SqlVal, with_archive};
 use crate::json::{PyJson, content_text, parse_json};
+use crate::platform;
 use crate::pytext::{
     clean, clean_line, expanduser, lexical_abspath, most_common, norm_visible, pad_left, pad_right,
-    parse_iso_date, py_basename, py_isdigit, py_splitext, py_strip, redact, safe_name,
-    strip_controls, truncate_bytes, truncate_chars,
+    parse_iso_date, py_isdigit, py_splitext, py_strip, redact, safe_name, strip_controls,
+    truncate_bytes, truncate_chars,
 };
 
 #[derive(Debug)]
@@ -161,18 +161,14 @@ pub fn cleaned_message_text(raw: Option<&str>) -> String {
     }
 }
 
-/// Canonicalize `cache_dir` into a trailing-slash prefix used to verify
-/// that attachment paths reside strictly inside the cache directory.
-pub fn cache_dir_prefix(cache_dir: &Path) -> Option<String> {
-    fs::canonicalize(cache_dir).ok().map(|p| {
-        let s = p.to_string_lossy().into_owned();
-        if s.ends_with('/') { s } else { format!("{s}/") }
-    })
+/// Canonicalize `cache_dir` so attachment paths can be verified as strictly inside it.
+pub fn cache_dir_prefix(cache_dir: &Path) -> Option<PathBuf> {
+    fs::canonicalize(cache_dir).ok()
 }
 
 /// If the attachment's `media.path` resolves to an existing regular file strictly
 /// inside `cache_prefix`, return its canonical path.
-pub fn attachment_downloaded_path(obj: &PyJson, cache_prefix: Option<&str>) -> Option<PathBuf> {
+pub fn attachment_downloaded_path(obj: &PyJson, cache_prefix: Option<&Path>) -> Option<PathBuf> {
     let cache_prefix = cache_prefix?;
     let src = obj
         .get("media")
@@ -180,8 +176,7 @@ pub fn attachment_downloaded_path(obj: &PyJson, cache_prefix: Option<&str>) -> O
         .and_then(PyJson::as_str)
         .filter(|s| !s.is_empty())?;
     let real = fs::canonicalize(src).ok()?;
-    let real_str = real.to_string_lossy();
-    if !real_str.starts_with(cache_prefix) {
+    if real == cache_prefix || !real.starts_with(cache_prefix) {
         return None;
     }
     let meta = fs::metadata(&real).ok()?;
@@ -192,7 +187,7 @@ pub fn attachment_downloaded_path(obj: &PyJson, cache_prefix: Option<&str>) -> O
 }
 
 /// Return whether the attachment has a downloaded regular file strictly inside `cache_prefix`.
-pub fn is_attachment_downloaded(obj: &PyJson, cache_prefix: Option<&str>) -> bool {
+pub fn is_attachment_downloaded(obj: &PyJson, cache_prefix: Option<&Path>) -> bool {
     attachment_downloaded_path(obj, cache_prefix).is_some()
 }
 
@@ -794,7 +789,7 @@ fn makedirs_leaf_0700(dest: &Path) -> io::Result<()> {
     {
         fs::create_dir_all(parent)?;
     }
-    match DirBuilder::new().mode(0o700).create(dest) {
+    match platform::create_private_dir(dest) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             if dest.is_dir() {
@@ -872,11 +867,14 @@ fn extract_attachments(
         };
 
         let (stem, ext_from_label) = py_splitext(&label);
-        let real_str = real.to_string_lossy();
         let ext = if !ext_from_label.is_empty() {
             ext_from_label.to_string()
         } else {
-            let (_, real_ext) = py_splitext(&real_str);
+            let real_name = real
+                .file_name()
+                .map(std::ffi::OsStr::to_string_lossy)
+                .unwrap_or_default();
+            let (_, real_ext) = py_splitext(&real_name);
             truncate_bytes(truncate_chars(real_ext, 10), 40).to_string()
         };
 
@@ -889,23 +887,17 @@ fn extract_attachments(
 
         let mut fin = fs::File::open(&real)
             .map_err(|e| AppError::Fail(format!("could not read attachment: {e}")))?;
-        let mut fout = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&target)
+        let mut fout = platform::create_private_file(&target)
             .map_err(|e| AppError::Fail(format!("could not create destination file: {e}")))?;
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o600))
-            .map_err(|e| AppError::Fail(format!("could not set file permissions: {e}")))?;
         io::copy(&mut fin, &mut fout)
             .map_err(|e| AppError::Fail(format!("error copying attachment: {e}")))?;
 
         copied += 1;
-        let target_str = target.to_string_lossy();
-        write_line(
-            out,
-            &format!("  copied: {}", strip_controls(py_basename(&target_str))),
-        )?;
+        let target_name = target
+            .file_name()
+            .map(std::ffi::OsStr::to_string_lossy)
+            .unwrap_or_default();
+        write_line(out, &format!("  copied: {}", strip_controls(&target_name)))?;
     }
     write_line(out, &format!("{copied} copied, {missing} not downloaded."))?;
     Ok(())

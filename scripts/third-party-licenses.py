@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 
 FEATURES = ["--no-default-features", "--features", "bundled"]
-TARGET = "x86_64-unknown-linux-gnu"
+TARGETS = ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc")
 MARKERS = ("LICENSE", "LICENCE", "COPYING", "COPYRIGHT", "NOTICE", "UNLICENSE")
 # Build dependencies whose C sources end up inside the binaries.
 C_SOURCES = {"sqlcipher-src", "openssl-src"}
@@ -28,17 +28,21 @@ def license_files(root, nested):
     )
 
 
-meta = json.loads(run("cargo", "metadata", "--format-version", "1", "--locked",
-                      "--filter-platform", TARGET, *FEATURES))
-tree = run("cargo", "tree", "--locked", "--target", TARGET, *FEATURES,
-           "-e", "normal,build", "--prefix", "none", "--format", "{p}")
-linked = {tuple(line.split()[:2]) for line in tree.splitlines() if line.strip()}
+packages = {}
+for target in TARGETS:
+    meta = json.loads(run("cargo", "metadata", "--format-version", "1", "--locked",
+                          "--filter-platform", target, *FEATURES))
+    tree = run("cargo", "tree", "--locked", "--target", target, *FEATURES,
+               "-e", "normal,build", "--prefix", "none", "--format", "{p}")
+    linked = {tuple(line.split()[:2]) for line in tree.splitlines() if line.strip()}
+    for p in meta["packages"]:
+        if p["source"] is None or (p["name"], "v" + p["version"]) not in linked:
+            continue
+        packages.setdefault((p["name"], p["version"]), p)
 
 texts = {}
 print("Third-party software included in the zapfast-reader release binaries.\n")
-for p in sorted(meta["packages"], key=lambda p: (p["name"], p["version"])):
-    if p["source"] is None or (p["name"], "v" + p["version"]) not in linked:
-        continue
+for _, p in sorted(packages.items()):
     print(f"{p['name']} {p['version']}  [{p['license']}]  {p['repository'] or ''}".rstrip())
     root = Path(p["manifest_path"]).parent
     for f in license_files(root, p["name"] in C_SOURCES):

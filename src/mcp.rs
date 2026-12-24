@@ -1239,12 +1239,15 @@ pub fn run_mcp_with_env(raw_args: &[String], env: &EnvConfig, system_tz: Option<
 
 /// Entry point for the `zapfast-mcp` binary.
 pub fn run() -> ExitCode {
-    crate::harden_process();
+    crate::platform::harden_process();
     // The default panic message can quote data; keep stderr free of archive contents.
     std::panic::set_hook(Box::new(|_| {
         let _ = writeln!(io::stderr(), "zapfast-mcp: internal error");
     }));
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args = match crate::collect_args() {
+        Ok(a) => a,
+        Err(code) => return code,
+    };
     let env = EnvConfig::from_process_env();
     let system_tz = detect_system_timezone();
     run_mcp_with_env(&raw_args, &env, system_tz.as_deref())

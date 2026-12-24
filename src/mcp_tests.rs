@@ -155,6 +155,7 @@ fn test_mcp_cli_args_and_config_precedence() {
         zapfast_cache_dir: Some("/env/ca".into()),
         zapfast_timezone: Some("UTC".into()),
         home: Some("/tmp/fakehome".into()),
+        local_app_data: Some(r"C:\fake\local".into()),
         ..Default::default()
     };
     let cfg = resolve_config_opts(&opts, &env, Some("America/New_York")).unwrap();
@@ -162,7 +163,7 @@ fn test_mcp_cli_args_and_config_precedence() {
     assert_eq!(cfg.state_root, PathBuf::from("/tmp/st"));
     assert_eq!(
         cfg.account_state_dir,
-        PathBuf::from("/tmp/st/accounts/work_2")
+        PathBuf::from("/tmp/st").join("accounts").join("work_2")
     );
     assert_eq!(cfg.cache_dir, PathBuf::from("/tmp/ca"));
     assert_eq!(cfg.timezone, chrono_tz::Europe::London);
@@ -381,8 +382,14 @@ fn test_mcp_all_tools_redaction_and_attachments() {
     fs::write(&downloaded_file, b"%PDF-1.4").unwrap();
     let outside_file = outside_dir.join("secret.txt");
     fs::write(&outside_file, b"outside").unwrap();
-    let escape_link = cache_dir.join("escape.txt");
-    std::os::unix::fs::symlink(&outside_file, &escape_link).unwrap();
+    #[cfg(unix)]
+    let escape_path = {
+        let escape_link = cache_dir.join("escape.txt");
+        std::os::unix::fs::symlink(&outside_file, &escape_link).unwrap();
+        escape_link
+    };
+    #[cfg(not(unix))]
+    let escape_path = outside_file.clone();
 
     let db_path = db_dir.join(DB_NAME);
     let _writer = {
@@ -425,21 +432,22 @@ fn test_mcp_all_tools_redaction_and_attachments() {
             [r#"{"kind":"text","text":"Second message in cafe"}"#],
         )
         .unwrap();
+        let downloaded_json =
+            serde_json::to_string(&downloaded_file.display().to_string()).unwrap();
+        let escape_json = serde_json::to_string(&escape_path.display().to_string()).unwrap();
         conn.execute(
             "INSERT INTO messages VALUES ('c1', 'me', NULL, 1, 1736935200, ?1)",
             [format!(
-                r#"{{"kind":"document","file_name":"report +34 611 222 333.pdf","mime_type":"application/pdf","note +34 655 444 333":"ref 7777@g.us","media_key":"SECRET_KEY","direct_path":"/secret/path","url":"https://secret.example","file_sha256":"DEAD","media":{{"path":"{}"}}}}"#,
-                downloaded_file.display()
+                r#"{{"kind":"document","file_name":"report +34 611 222 333.pdf","mime_type":"application/pdf","note +34 655 444 333":"ref 7777@g.us","media_key":"SECRET_KEY","direct_path":"/secret/path","url":"https://secret.example","file_sha256":"DEAD","media":{{"path":{downloaded_json}}}}}"#
             )],
         )
         .unwrap();
 
-        // Attachment in c2 with symlink escape (must report downloaded: false)
+        // Attachment in c2 outside cache_dir (via symlink on Unix, direct outside path on Windows)
         conn.execute(
             "INSERT INTO messages VALUES ('c2', 'u1', 'Alice', 0, 1736931600, ?1)",
             [format!(
-                r#"{{"kind":"image","file_name":"photo.jpg","media":{{"path":"{}"}}}}"#,
-                escape_link.display()
+                r#"{{"kind":"image","file_name":"photo.jpg","media":{{"path":{escape_json}}}}}"#
             )],
         )
         .unwrap();
@@ -647,6 +655,7 @@ fn test_mcp_ambiguous_missing_chat_and_bad_args() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn test_mcp_persistent_connection_wal_reopen_and_recovery() {
     let dir = TempDir::new("persist");
@@ -753,6 +762,91 @@ fn test_mcp_persistent_connection_wal_reopen_and_recovery() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn test_mcp_windows_no_persistent_connection_and_rename() {
+    let dir = TempDir::new("win-nopersist");
+    let db_dir = dir.path().join("acc");
+    fs::create_dir_all(&db_dir).unwrap();
+    let db_path = db_dir.join(DB_NAME);
+
+    let key_calls = AtomicUsize::new(0);
+    let locked = AtomicBool::new(true);
+
+    let cfg = make_cfg(&db_dir, dir.path(), chrono_tz::UTC);
+    let mut server = McpServer::new(cfg, |_| {
+        key_calls.fetch_add(1, Ordering::SeqCst);
+        if locked.load(Ordering::SeqCst) {
+            Err(KeyringError::Locked)
+        } else {
+            Ok(Zeroizing::new(TEST_KEY_HEX.to_string()))
+        }
+    });
+
+    // 1. Missing archive -> isError, keyring not touched.
+    let miss = call_tool(&mut server, "list_chats", json!({}));
+    assert_eq!(miss["isError"], true);
+    assert_eq!(key_calls.load(Ordering::SeqCst), 0);
+    assert!(!server.is_connected());
+
+    // 2. Create archive, keyring locked -> isError.
+    {
+        let writer = Connection::open(&db_path).unwrap();
+        create_schema(&writer, TEST_KEY_HEX);
+        writer
+            .execute(
+                "INSERT INTO chats VALUES ('c1', 'Alpha', 'direct', 100)",
+                [],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO messages VALUES ('c1', 'u1', 'Alice', 0, 100, 'first')",
+                [],
+            )
+            .unwrap();
+    }
+    let locked_res = call_tool(&mut server, "list_chats", json!({}));
+    assert_eq!(locked_res["isError"], true);
+    assert_eq!(key_calls.load(Ordering::SeqCst), 1);
+    assert!(!server.is_connected());
+
+    // 3. Unlock keyring -> call succeeds, connection is NOT kept open.
+    locked.store(false, Ordering::SeqCst);
+    let ok1 = call_tool(&mut server, "read_chat", json!({ "chat": "Alpha" }));
+    assert!(ok1.get("isError").is_none());
+    assert_eq!(ok1["structuredContent"]["total"], 1);
+    assert_eq!(key_calls.load(Ordering::SeqCst), 2);
+    assert!(!server.is_connected());
+
+    // 4. With writer closed and server idle, archive.db can be renamed away and replaced.
+    let old_path = db_dir.join("archive.db.old");
+    fs::rename(&db_path, &old_path).expect("archive.db must not be held open on Windows");
+    let _ = fs::remove_file(&old_path);
+    let _ = fs::remove_file(db_dir.join("archive.db-wal"));
+    let _ = fs::remove_file(db_dir.join("archive.db-shm"));
+
+    {
+        let conn2 = Connection::open(&db_path).unwrap();
+        create_schema(&conn2, TEST_KEY_HEX);
+        conn2
+            .execute("INSERT INTO chats VALUES ('c9', 'Beta', 'group', 300)", [])
+            .unwrap();
+        conn2
+            .execute(
+                "INSERT INTO messages VALUES ('c9', 'u9', 'Bob', 0, 300, 'replaced')",
+                [],
+            )
+            .unwrap();
+    }
+
+    let ok2 = call_tool(&mut server, "list_chats", json!({}));
+    assert!(ok2.get("isError").is_none());
+    assert_eq!(ok2["structuredContent"]["chats"][0]["name"], "Beta");
+    assert_eq!(key_calls.load(Ordering::SeqCst), 3);
+    assert!(!server.is_connected());
+}
+
 #[test]
 fn test_mcp_releases_wal_between_calls_and_survives_writer_restart_and_odd_rows() {
     let dir = TempDir::new("checkpoint");
@@ -772,7 +866,7 @@ fn test_mcp_releases_wal_between_calls_and_survives_writer_restart_and_odd_rows(
     let mut server = McpServer::new(cfg, ok_key);
     let first = call_tool(&mut server, "read_chat", json!({ "chat": "Alpha" }));
     assert_eq!(first["structuredContent"]["total"], 1);
-    assert!(server.is_connected());
+    assert_eq!(server.is_connected(), cfg!(unix));
 
     // The idle server must not block a full checkpoint.
     writer

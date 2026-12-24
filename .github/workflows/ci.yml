@@ -2,14 +2,21 @@ name: CI
 
 on:
   push:
+    branches:
+      - main
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  check:
-    name: Format, Clippy, and Tests
+  linux:
+    name: Linux (Format, Clippy, and Tests)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -17,10 +24,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install system SQLCipher
+      - name: Install system SQLCipher and Secret Service keyring
         run: |
           sudo apt-get update
-          sudo apt-get install -y libsqlcipher-dev pkg-config
+          sudo apt-get install -y libsqlcipher-dev pkg-config gnome-keyring dbus-x11
 
       - name: Install Rust toolchain
         run: |
@@ -34,13 +41,51 @@ jobs:
         run: cargo fmt --check
 
       - name: Clippy (default features)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Clippy (all features)
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Test (default features)
-        run: cargo test
+        run: cargo test --locked
 
       - name: Test (with test-hooks)
-        run: cargo test --features test-hooks
+        run: cargo test --locked --features test-hooks
+
+      - name: Test OS keyring roundtrip
+        run: |
+          dbus-run-session -- bash -c 'printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null; cargo test --locked --test keyring_roundtrip -- --ignored'
+
+  windows:
+    name: Windows (Clippy and Tests)
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      OPENSSL_SRC_PERL: 'C:\Strawberry\perl\bin\perl.exe'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy
+          rustc --version
+          cargo --version
+
+      - name: Clippy (bundled + test-hooks)
+        run: cargo clippy --locked --all-targets --no-default-features --features bundled,test-hooks -- -D warnings
+
+      - name: Test (bundled)
+        run: cargo test --locked --no-default-features --features bundled
+
+      - name: Test (bundled + test-hooks)
+        run: cargo test --locked --no-default-features --features bundled,test-hooks
+
+      - name: Test OS keyring roundtrip
+        run: cargo test --locked --no-default-features --features bundled --test keyring_roundtrip -- --ignored

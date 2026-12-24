@@ -1,13 +1,14 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::ffi::{CStr, CString};
 use std::hash::Hash;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use chrono::NaiveDate;
 use regex::Regex;
 use unicode_normalization::{UnicodeNormalization, char::canonical_combining_class};
+
+use crate::platform;
 
 /// Python `str.isspace()` / `\s`: Unicode White_Space plus U+001C..=U+001F.
 #[inline]
@@ -309,6 +310,31 @@ pub fn pad_left(s: &str, width: usize) -> String {
     }
 }
 
+/// Return whether `name` is a Windows reserved DOS device name.
+pub(crate) fn is_windows_reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    if stem.eq_ignore_ascii_case("CON")
+        || stem.eq_ignore_ascii_case("PRN")
+        || stem.eq_ignore_ascii_case("AUX")
+        || stem.eq_ignore_ascii_case("NUL")
+        || stem.eq_ignore_ascii_case("CONIN$")
+        || stem.eq_ignore_ascii_case("CONOUT$")
+    {
+        return true;
+    }
+    let bytes = stem.as_bytes();
+    if bytes.len() >= 4
+        && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+    {
+        let tail = &stem[3..];
+        let mut chars = tail.chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            return c.is_ascii_digit() || matches!(c, '\u{00B9}' | '\u{00B2}' | '\u{00B3}');
+        }
+    }
+    false
+}
+
 /// Sanitized filename with no path separators, unsafe characters, or phone numbers.
 pub fn safe_name(text: &str) -> String {
     let cleaned = clean(text).replace('\\', "/");
@@ -319,6 +345,11 @@ pub fn safe_name(text: &str) -> String {
     let mut out = String::new();
     out.push_str(truncate_bytes(truncate_chars(stem, 120), 200));
     out.push_str(truncate_bytes(truncate_chars(ext, 10), 40));
+    let trimmed_len = out.trim_end_matches([' ', '.']).len();
+    out.truncate(trimmed_len);
+    if cfg!(windows) && is_windows_reserved(&out) {
+        out.insert(0, '_');
+    }
     out
 }
 
@@ -523,22 +554,28 @@ pub fn expanduser(path: &str) -> String {
         return path.to_string();
     }
     let rest = &path[1..];
-    let (user, tail) = match rest.find('/') {
+    let sep_pos = if cfg!(windows) {
+        rest.find(['/', '\\'])
+    } else {
+        rest.find('/')
+    };
+    let (user, tail) = match sep_pos {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
     };
     let home = if user.is_empty() {
-        std::env::var("HOME")
-            .ok()
-            .filter(|h| !h.is_empty())
-            .or_else(current_user_home)
+        platform::home_dir()
     } else {
-        user_home(user)
+        platform::user_home(user)
     };
     let Some(home) = home else {
         return path.to_string();
     };
-    let trimmed = home.trim_end_matches('/');
+    let trimmed = if cfg!(windows) {
+        home.trim_end_matches(['/', '\\'])
+    } else {
+        home.trim_end_matches('/')
+    };
     if trimmed.is_empty() && tail.is_empty() {
         "/".to_string()
     } else {
@@ -546,52 +583,17 @@ pub fn expanduser(path: &str) -> String {
     }
 }
 
-pub(crate) fn current_user_home() -> Option<String> {
-    // SAFETY: getuid and getpwuid_r are standard POSIX calls with properly sized buffer.
-    unsafe {
-        let uid = libc::getuid();
-        let mut pwd = std::mem::zeroed::<libc::passwd>();
-        let mut buf = vec![0u8; 4096];
-        let mut res: *mut libc::passwd = std::ptr::null_mut();
-        let rc = libc::getpwuid_r(
-            uid,
-            &mut pwd,
-            buf.as_mut_ptr().cast::<libc::c_char>(),
-            buf.len(),
-            &mut res,
-        );
-        if rc == 0 && !res.is_null() && !pwd.pw_dir.is_null() {
-            CStr::from_ptr(pwd.pw_dir).to_str().ok().map(str::to_string)
-        } else {
-            None
-        }
-    }
-}
-
-fn user_home(user: &str) -> Option<String> {
-    let c_user = CString::new(user).ok()?;
-    // SAFETY: getpwnam_r is a standard POSIX call with properly sized buffer.
-    unsafe {
-        let mut pwd = std::mem::zeroed::<libc::passwd>();
-        let mut buf = vec![0u8; 4096];
-        let mut res: *mut libc::passwd = std::ptr::null_mut();
-        let rc = libc::getpwnam_r(
-            c_user.as_ptr(),
-            &mut pwd,
-            buf.as_mut_ptr().cast::<libc::c_char>(),
-            buf.len(),
-            &mut res,
-        );
-        if rc == 0 && !res.is_null() && !pwd.pw_dir.is_null() {
-            CStr::from_ptr(pwd.pw_dir).to_str().ok().map(str::to_string)
-        } else {
-            None
-        }
-    }
+/// Lexical `os.path.abspath`: joins with cwd if relative, resolves `.` and `..` lexically.
+#[cfg(windows)]
+pub fn lexical_abspath(path: &str) -> std::io::Result<PathBuf> {
+    std::path::absolute(Path::new(path))
 }
 
 /// Lexical `os.path.abspath`: joins with cwd if relative, resolves `.` and `..` lexically.
+#[cfg(not(windows))]
 pub fn lexical_abspath(path: &str) -> std::io::Result<PathBuf> {
+    use std::path::Component;
+
     let p = Path::new(path);
     let full = if p.is_absolute() {
         p.to_path_buf()

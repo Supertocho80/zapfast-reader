@@ -1,3 +1,6 @@
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+compile_error!("zapfast-reader only supports Linux and Windows");
+
 #[cfg(not(any(feature = "system-sqlcipher", feature = "bundled")))]
 compile_error!("enable either the `system-sqlcipher` (default) or the `bundled` feature");
 
@@ -8,6 +11,7 @@ pub mod db;
 pub mod json;
 pub mod keyring;
 pub mod mcp;
+pub mod platform;
 pub mod pytext;
 
 #[cfg(test)]
@@ -124,28 +128,32 @@ pub fn run_with_env(raw_args: &[String], env: &EnvConfig, system_tz: Option<&str
     }
 }
 
-/// Disable core dumps and ptrace attach so a crash never writes keys or messages to disk.
-pub fn harden_process() {
-    // SAFETY: prctl(PR_SET_DUMPABLE, 0, ...) and setrlimit(RLIMIT_CORE, 0) are
-    // standard Linux syscalls with valid arguments.
-    unsafe {
-        let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
-        let lim = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        let _ = libc::setrlimit(libc::RLIMIT_CORE, &lim);
+/// Collect process arguments (excluding argv[0]), failing cleanly on non-Unicode input.
+pub(crate) fn collect_args() -> Result<Vec<String>, ExitCode> {
+    let mut args = Vec::new();
+    for raw in std::env::args_os().skip(1) {
+        match raw.into_string() {
+            Ok(s) => args.push(s),
+            Err(_) => {
+                let _ = writeln!(io::stderr(), "error: arguments must be valid Unicode");
+                return Err(ExitCode::from(2));
+            }
+        }
     }
+    Ok(args)
 }
 
 /// Entry point for the `zapfast-reader` binary.
 pub fn run() -> ExitCode {
-    harden_process();
+    platform::harden_process();
     // The default panic message can quote data; keep stderr free of archive contents.
     std::panic::set_hook(Box::new(|_| {
         let _ = writeln!(io::stderr(), "zapfast-reader: internal error");
     }));
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args = match collect_args() {
+        Ok(a) => a,
+        Err(code) => return code,
+    };
     let env = EnvConfig::from_process_env();
     let system_tz = detect_system_timezone();
     run_with_env(&raw_args, &env, system_tz.as_deref())
