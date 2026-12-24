@@ -1,7 +1,9 @@
 [package]
 name = "zapfast-reader"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
+rust-version = "1.89"
+license = "GPL-3.0-only"
 description = "Read-only CLI and MCP server for ZapFast's SQLCipher-encrypted WhatsApp archive"
 repository = "https://github.com/Supertocho80/zapfast-reader-rs"
 readme = "README.md"

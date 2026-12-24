@@ -65,6 +65,8 @@ jobs:
           install -Dm755 target/release/zapfast-reader "dist/${STAGE}/zapfast-reader"
           install -Dm755 target/release/zapfast-mcp "dist/${STAGE}/zapfast-mcp"
           install -Dm644 README.md "dist/${STAGE}/README.md"
+          install -Dm644 LICENSE "dist/${STAGE}/LICENSE"
+          install -Dm644 THIRD-PARTY-LICENSES.txt "dist/${STAGE}/THIRD-PARTY-LICENSES.txt"
           tar -C dist -czf "dist/${ARCHIVE}" "${STAGE}"
           rm -rf "dist/${STAGE}"
           (cd dist && sha256sum "${ARCHIVE}" > SHA256SUMS)

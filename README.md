@@ -1,5 +1,7 @@
 # zapfast-reader
 
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
+
 Read-only command-line tool (`zapfast-reader`) and local stdio MCP server (`zapfast-mcp`) in Rust for inspecting ZapFast's SQLCipher-encrypted WhatsApp archive (`archive.db`).
 
 `zapfast-reader` lists chats, reads message history, searches message text, and lists or extracts already-downloaded attachments without modifying the archive or touching your WhatsApp session credentials. `zapfast-mcp` exposes the read-only query capabilities over the Model Context Protocol (MCP) on local stdio without any extraction, sending, or writing tools.
@@ -7,6 +9,8 @@ Read-only command-line tool (`zapfast-reader`) and local stdio MCP server (`zapf
 > **Disclaimer:** `zapfast-reader` is an unofficial, independent tool and is not affiliated with, endorsed by, or maintained by ZapFast or WhatsApp.
 
 > **Privacy note:** The `zapfast-reader` and `zapfast-mcp` binaries themselves make no network requests, never write to `archive.db`, never open `session.db`, and redact WhatsApp JIDs and phone numbers before returning output. However, when you use `zapfast-mcp` with an AI client, whatever the MCP tools return is sent by that client to its configured AI provider.
+
+**Contents:** [Requirements](#requirements) · [Installation](#installation) · [CLI usage](#usage-cli) · [MCP server](#mcp-server) · [Security](#security) · [Limitations](#limitations) · [Troubleshooting](#troubleshooting) · [Development](#development) · [License](#license)
 
 ## Requirements
 
@@ -26,11 +30,11 @@ Read-only command-line tool (`zapfast-reader`) and local stdio MCP server (`zapf
 
 ### Option 1: Prebuilt release archive (x86_64 Linux)
 
-When a release is available on [GitHub Releases](https://github.com/Supertocho80/zapfast-reader-rs/releases), you can download the `x86_64` Linux tarball (SQLCipher and OpenSSL bundled; needs glibc 2.35 or newer) (`zapfast-reader-<version>-x86_64-linux.tar.gz`) and its `SHA256SUMS` file:
+Download the tarball and its `SHA256SUMS` file from [GitHub Releases](https://github.com/Supertocho80/zapfast-reader-rs/releases). SQLCipher and OpenSSL are statically linked; glibc 2.35 or newer is required (Ubuntu 22.04, Debian 12, Fedora 36 or later).
 
 ```bash
-# Replace VERSION with the release version (for example 0.3.0)
-VERSION=0.3.0
+# Replace VERSION with the release version
+VERSION=0.4.0
 BASE_URL="https://github.com/Supertocho80/zapfast-reader-rs/releases/download/v${VERSION}"
 ARCHIVE="zapfast-reader-${VERSION}-x86_64-linux.tar.gz"
 
@@ -98,7 +102,7 @@ zapfast-reader --attachments --chat "name" --extract DIR [--name TEXT] [--today 
 | `--groups` | With `--chats`: show group chats only |
 | `--limit N` | With `--chats`: maximum number of chats to show (default: `40`) |
 | `--chat NAME` | Show messages from a chat (case-insensitive, accent-insensitive partial match) |
-| `--search TEXT` | Search text across all messages |
+| `--search TEXT` | Search message text, media captions, document file names and poll questions |
 | `--today` | Filter to messages from today (in the configured timezone) |
 | `--since YYYY-MM-DD` | Filter to messages on or after this date (in the configured timezone) |
 | `--last N` | Show the `N` most recent matching messages (defaults: `50` for `--chat` without `--since`/`--today` and for `--attachments`; `20` for `--search`) |
@@ -149,7 +153,7 @@ zapfast-reader --account 2 --chats --limit 10
 
 - **`list_chats`**: list active chats ordered by recent activity (`groups_only`, `limit` default `40`, max `200`).
 - **`read_chat`**: read messages from a chat by partial match (`chat`, `today` or `since`, `last` default `50`, max `500`).
-- **`search_messages`**: search message text across all chats or a single chat (`query`, optional `chat`, `today` or `since`, `last` default `20`, max `200`).
+- **`search_messages`**: search message text, captions, document file names and poll questions across all chats or a single chat (`query`, optional `chat`, `today` or `since`, `last` default `20`, max `200`).
 - **`list_attachments`**: list non-text attachments with safe scalar metadata (`chat`, `name`, `today` or `since`, `last` default `50`, max `200`). Attachments include only a `downloaded` boolean and never reveal local paths, URLs, keys, or hashes.
 
 Every string returned by `zapfast-mcp` (chat names, senders, message texts, file names, metadata keys and values, candidates, and echoed queries) passes through the same JID and phone-number redaction as the CLI. Error messages returned to the client omit local filesystem paths.
@@ -170,7 +174,21 @@ To pass an option such as `--timezone` or `--account`, append it after the binar
 claude mcp add --scope user zapfast -- "$HOME/.local/bin/zapfast-mcp" --timezone Europe/London
 ```
 
-Verify and remove:
+To share the configuration through a project instead, put this in the project's `.mcp.json` (Claude Code expands `${HOME}`):
+
+```json
+{
+  "mcpServers": {
+    "zapfast": {
+      "type": "stdio",
+      "command": "${HOME}/.local/bin/zapfast-mcp",
+      "args": ["--timezone", "Europe/London"]
+    }
+  }
+}
+```
+
+Verify (inside a session, `/mcp` shows the connection and its tools) and remove:
 
 ```bash
 claude mcp list
@@ -186,13 +204,17 @@ Edit `~/.config/Claude/claude_desktop_config.json` and merge the `"zapfast"` ent
   "mcpServers": {
     "zapfast": {
       "command": "/home/YOUR_USER/.local/bin/zapfast-mcp",
-      "args": []
+      "args": [],
+      "env": {
+        "ZAPFAST_ACCOUNT": "1",
+        "ZAPFAST_TIMEZONE": "Europe/London"
+      }
     }
   }
 }
 ```
 
-Restart Claude Desktop after saving the file.
+`args` and `env` are optional. Restart Claude Desktop after saving the file.
 
 ### Other MCP clients
 
@@ -209,13 +231,33 @@ Any MCP client that supports local stdio servers can run:
 - *"Search my WhatsApp messages since 2025-01-15 for 'invoice' in the 'Contoso Ops' chat."*
 - *"List PDF attachments shared in 'Northwind Team' and tell me which ones are downloaded."*
 
-## Security guarantees
+## Security
 
-- **In-memory key handling:** the 32-byte archive key is retrieved from Secret Service over D-Bus using a Diffie-Hellman encrypted session (pure-Rust cryptography) under service `rocks.zapfast.ZapFast` and username `archive-<sha256(canonical account state directory)>`. Neither binary ever unlocks the keyring, triggers interactive prompts, or spawns external processes.
-- **Zeroization:** raw key bytes, the hex-encoded key, and the `PRAGMA key` statement are zeroized in memory after use. The key is never retained across calls in `zapfast-mcp`, and is never printed, logged, written to disk, or passed in command-line arguments.
-- **Never touches `session.db`:** only `<state-dir>/accounts/<account>/archive.db` (and its `-wal`/`-shm` sidecars when present) is read.
-- **Redaction:** JIDs (`@s.whatsapp.net`, `@g.us`, `@lid`, `@c.us`) and phone numbers are redacted before output. Sensitive attachment metadata keys matching `key`, `url`, `path`, `sha`, `hash`, `enc`, `thumb`, `token`, `jid`, or `link` are omitted from output.
-- **Safe attachment extraction (CLI only):** only regular files whose canonical path lies strictly inside the configured cache directory are copied. Destination directories are created with mode `0700`, copied files with mode `0600`, and existing files are never overwritten (collisions get a ` (2)`, ` (3)`, ... suffix).
+- **Key handling:** the 32-byte archive key is read from Secret Service over D-Bus through a Diffie-Hellman encrypted session, under service `rocks.zapfast.ZapFast` and username `archive-<sha256(canonical account state directory)>`. It is never printed, logged, written to disk, or passed as an argument. Neither binary unlocks the keyring, shows prompts, or starts other processes.
+- **Key lifetime:** this program's own copies of the key are zeroized after use. SQLCipher keeps its own copy inside an open connection: for the duration of one command in the CLI, and until the process exits in `zapfast-mcp`.
+- **No core dumps:** both binaries mark themselves non-dumpable and disable core files, so a crash does not write the key or messages to disk.
+- **Read-only:** only `archive.db` and its `-wal`/`-shm` files are opened. `session.db`, which holds the WhatsApp session, is never touched.
+- **Redaction:** WhatsApp JIDs and phone numbers in the usual formats are replaced before output. Attachment metadata whose key contains `key`, `url`, `path`, `sha`, `hash`, `enc`, `thumb`, `token`, `jid`, or `link` is omitted.
+- **Terminal safety:** control characters, escape sequences, and invisible or bidirectional formatting characters in messages and names are neutralized, so a message cannot drive your terminal or hide a number from redaction.
+- **Attachment extraction (CLI only):** only regular files whose canonical path is inside the cache directory are copied. New destination directories get mode `0700`, files get `0600`, and existing files are never overwritten (` (2)`, ` (3)`, ... is added).
+- **MCP surface:** stdio only, no network listener, four read tools, validated arguments, input lines capped at 1 MiB, and error messages without local paths.
+
+What it does **not** protect against: any program running as your user can already ask an unlocked keyring for the same key. Registering `zapfast-mcp` in an AI client gives that client access to your whole archive.
+
+### Installing it on another machine
+
+The tool contains no key and no user-specific data. It only reads the archive of the user who runs it, with the key in that user's own keyring. Copying the binaries, or even someone's `archive.db`, does not give access without that key.
+
+## Limitations
+
+- Linux only; prebuilt binaries are `x86_64` only.
+- It sees only what ZapFast has stored locally. It does not download history or media.
+- It depends on ZapFast's internal database layout, which can change in any ZapFast update.
+- Redaction is pattern-based. Unusual formats, numbers under 9 characters, or numbers written in words can pass, and long numbers that are not phones (order numbers, ISO dates) can be redacted.
+- **Archived chats and chats locked in ZapFast are included.** The lock is a ZapFast interface feature, not encryption, and this tool does not apply it.
+- Audio, images, and video are not transcribed or described. Reactions, quoted messages, and edit history are not shown.
+- Chats are selected by name. Two chats with exactly the same name cannot be told apart.
+- If the process is killed during the temporary-copy fallback described below, an encrypted copy can remain in `$TMPDIR/zapfast-reader-*`. It is safe to delete.
 
 ## How the database is opened
 
@@ -244,3 +286,30 @@ Any MCP client that supports local stdio servers can run:
   Adjust the `--chat` value; use `--chats` to see the available names.
 - **`error: sqlcipher: error ...`**
   SQLCipher returned an error opening or reading the archive (for example `NotADatabase` if the keyring key does not match the database).
+
+## Development
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test
+cargo test --features test-hooks   # adds the end-to-end MCP test
+```
+
+Tests use invented data and temporary encrypted databases only. The `test-hooks` feature lets environment variables replace the keyring key and must never be enabled in an installed build.
+
+After changing dependencies, regenerate the third-party notices:
+
+```bash
+python3 scripts/third-party-licenses.py > THIRD-PARTY-LICENSES.txt
+```
+
+To release, set the version in `Cargo.toml` and push a matching `vX.Y.Z` tag. The release workflow tests, builds, and publishes the tarball with its checksums.
+
+## License
+
+Copyright (C) 2026 Aleix Daroca.
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License, version 3, as published by the Free Software Foundation. It is distributed **without any warranty**. See [LICENSE](LICENSE).
+
+The release binaries include third-party software under its own licenses, listed in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
