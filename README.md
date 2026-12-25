@@ -55,11 +55,15 @@ Make sure `~/.local/bin` is on your `PATH`, then check it with `zapfast-reader -
 
 ### Windows: prebuilt binaries
 
-Open PowerShell as your normal user (no administrator rights needed) and run:
+**Use Command Prompt (`cmd`).** It is the terminal that works first time: Windows PowerShell 5.1 garbles accents and emoji when it captures or redirects the output (see [Troubleshooting](#troubleshooting)), while `cmd` keeps them as UTF-8.
 
-```powershell
-irm https://github.com/Supertocho80/zapfast-reader-rs/releases/latest/download/install.ps1 | iex
+Open Command Prompt as your normal user (no administrator rights needed), run:
+
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -c "irm https://github.com/Supertocho80/zapfast-reader-rs/releases/latest/download/install.ps1 | iex"
 ```
+
+Then open a **new** Command Prompt window and run `zapfast-reader --chats --limit 5`.
 
 The installer downloads the latest release, verifies `SHA256SUMS`, installs `zapfast-reader.exe` and `zapfast-mcp.exe` to `%LOCALAPPDATA%\Programs\zapfast-reader`, adds that folder to your user `PATH`, and runs a quick check.
 
@@ -373,7 +377,7 @@ The tool contains no key and no user-specific data. It only reads the archive of
 - **`error: sqlcipher: error ...`**
   SQLCipher could not open or read the archive. `NotADatabase` means the keyring key does not match it. `the archive layout is not recognized` means a ZapFast update changed its database; look for a newer `zapfast-reader`.
 - **Accents or emoji look wrong in Windows PowerShell 5.1**
-  Output is UTF-8. PowerShell 5.1 shows accents and emoji wrong only when piping or capturing output unless you run `[Console]::OutputEncoding = [Text.Encoding]::UTF8` first.
+  Output is UTF-8, but PowerShell 5.1 decodes it with the legacy console code page when piping, capturing or redirecting. Use Command Prompt, or run `[Console]::OutputEncoding = [Text.Encoding]::UTF8` first.
 
 ## Development
 
