@@ -38,7 +38,7 @@ Download the tarball and its `SHA256SUMS` file from [GitHub Releases](https://gi
 
 ```bash
 # Replace VERSION with the release version
-VERSION=1.1.0
+VERSION=1.1.1
 BASE_URL="https://github.com/Supertocho80/zapfast-reader-rs/releases/download/v${VERSION}"
 ARCHIVE="zapfast-reader-${VERSION}-x86_64-linux.tar.gz"
 
@@ -55,29 +55,26 @@ Make sure `~/.local/bin` is on your `PATH`, then check it with `zapfast-reader -
 
 ### Windows: prebuilt binaries
 
-**Use Command Prompt (`cmd`).** It is the terminal that works first time: Windows PowerShell 5.1 garbles accents and emoji when it captures or redirects the output (see [Troubleshooting](#troubleshooting)), while `cmd` keeps them as UTF-8.
+1. Sign in to GitHub and download `zapfast-reader-<version>-x86_64-windows.zip` from [Releases](https://github.com/Supertocho80/zapfast-reader-rs/releases/latest).
+2. Unzip it (right click, *Extract all*).
+3. Double-click `install.cmd`. If Windows asks whether to run it, confirm.
+4. Open a **new** Command Prompt (`cmd`) window and run `zapfast-reader --chats --limit 5`.
 
-Open Command Prompt as your normal user (no administrator rights needed), run:
+**Use Command Prompt, not PowerShell:** Windows PowerShell 5.1 garbles accents and emoji when it captures or redirects the output (see [Troubleshooting](#troubleshooting)), while `cmd` keeps them as UTF-8.
+
+While this repository is private, anonymous downloads return 404. If it is public, this single command in `cmd` also installs it:
 
 ```bat
 powershell -NoProfile -ExecutionPolicy Bypass -c "irm https://github.com/Supertocho80/zapfast-reader-rs/releases/latest/download/install.ps1 | iex"
 ```
 
-Then open a **new** Command Prompt window and run `zapfast-reader --chats --limit 5`.
-
-The installer downloads the latest release, verifies `SHA256SUMS`, installs `zapfast-reader.exe` and `zapfast-mcp.exe` to `%LOCALAPPDATA%\Programs\zapfast-reader`, adds that folder to your user `PATH`, and runs a quick check.
-
-If you downloaded and unpacked the release zip manually, run `install.ps1` from the unpacked folder (Windows blocks unsigned downloaded scripts under the default execution policy):
-
-```powershell
-powershell -ExecutionPolicy Bypass -File install.ps1
-```
+The installer installs the files next to it (or, run on its own, downloads the latest release and verifies `SHA256SUMS`), putting `zapfast-reader.exe` and `zapfast-mcp.exe` in `%LOCALAPPDATA%\Programs\zapfast-reader`, adds that folder to your user `PATH`, and runs a quick check.
 
 Or install manually without the script:
 
 ```powershell
 # Replace the version with the release version
-$Version = "1.1.0"
+$Version = "1.1.1"
 $Name = "zapfast-reader-$Version-x86_64-windows"
 $Base = "https://github.com/Supertocho80/zapfast-reader-rs/releases/download/v$Version"
 $Dest = "$env:LOCALAPPDATA\Programs\zapfast-reader"
