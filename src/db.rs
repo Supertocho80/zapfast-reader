@@ -1,6 +1,5 @@
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -9,6 +8,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags};
 use zeroize::Zeroizing;
 
 use crate::keyring::KeyringError;
+use crate::platform;
 use crate::pytext::py_float_repr;
 
 pub const DB_NAME: &str = "archive.db";
@@ -123,13 +123,13 @@ impl TempDirGuard {
         let base = std::env::temp_dir();
         for _ in 0..64 {
             let mut rnd = [0u8; 12];
-            fill_random(&mut rnd)?;
+            getrandom::fill(&mut rnd).map_err(io::Error::other)?;
             let mut suffix = String::with_capacity(24);
             for b in rnd {
                 suffix.push_str(&format!("{b:02x}"));
             }
             let candidate = base.join(format!("zapfast-reader-{suffix}"));
-            match DirBuilder::new().mode(0o700).create(&candidate) {
+            match platform::create_private_dir(&candidate) {
                 Ok(()) => return Ok(Self { path: candidate }),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
@@ -152,33 +152,7 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn fill_random(buf: &mut [u8]) -> io::Result<()> {
-    // SAFETY: getrandom is a standard Linux syscall exposed via libc.
-    let mut filled = 0;
-    while filled < buf.len() {
-        let ret = unsafe {
-            libc::getrandom(
-                buf[filled..].as_mut_ptr().cast::<libc::c_void>(),
-                buf.len() - filled,
-                0,
-            )
-        };
-        if ret < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        filled += ret as usize;
-    }
-    Ok(())
-}
-
-/// Percent-encode a filesystem path for use in a `file:` SQLite URI.
-fn encode_sqlite_uri_path(path: &Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
-    let bytes = path.as_os_str().as_bytes();
+fn percent_encode_uri_bytes(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() + 16);
     for &b in bytes {
         match b {
@@ -190,6 +164,37 @@ fn encode_sqlite_uri_path(path: &Path) -> String {
         }
     }
     out
+}
+
+/// Percent-encode a filesystem path for use in a `file:` SQLite URI.
+#[cfg(not(windows))]
+pub(crate) fn encode_sqlite_uri_path(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    percent_encode_uri_bytes(path.as_os_str().as_bytes())
+}
+
+/// Percent-encode a Windows filesystem path for use in a `file://` SQLite URI.
+#[cfg(windows)]
+pub(crate) fn encode_sqlite_uri_path(path: &Path) -> String {
+    let abs = if path.is_relative() {
+        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let s = abs.to_string_lossy();
+    let normalized = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.into_owned()
+    };
+    let mut slashed = normalized.replace('\\', "/");
+    let bytes = slashed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        slashed.insert(0, '/');
+    }
+    percent_encode_uri_bytes(slashed.as_bytes())
 }
 
 fn is_fallback_eligible(err: &rusqlite::Error) -> bool {
@@ -204,11 +209,27 @@ fn is_fallback_eligible(err: &rusqlite::Error) -> bool {
 
 /// Sanitize a rusqlite error without ever exposing the PRAGMA key or raw SQL.
 fn sanitize_sqlite_error(err: &rusqlite::Error) -> String {
+    const KEY_HINT: &str = "; the key in the OS keyring does not open this archive";
+    const SCHEMA_HINT: &str = "; the archive layout is not recognized, this ZapFast version may need a newer zapfast-reader";
+
     match err {
         rusqlite::Error::SqliteFailure(ffi_err, _) => {
-            format!(
+            let base = format!(
                 "sqlcipher: error {:?} (code {})",
                 ffi_err.code, ffi_err.extended_code
+            );
+            match ffi_err.code {
+                ErrorCode::NotADatabase => format!("{base}{KEY_HINT}"),
+                ErrorCode::Unknown if ffi_err.extended_code.get() == 1 => {
+                    format!("{base}{SCHEMA_HINT}")
+                }
+                _ => base,
+            }
+        }
+        rusqlite::Error::SqlInputError { error, .. } => {
+            format!(
+                "sqlcipher: error {:?} (code {}){SCHEMA_HINT}",
+                error.code, error.extended_code
             )
         }
         _ => "sqlcipher: error querying the database".to_string(),
@@ -224,6 +245,8 @@ fn configure_connection(conn: &Connection, key_hex: &Zeroizing<String>) -> rusql
     pragma.push_str(PREFIX);
     pragma.push_str(key_hex.as_str());
     pragma.push_str(SUFFIX);
+    // SQLCipher otherwise logs a wrong key to stderr on its own.
+    let _ = conn.execute_batch("PRAGMA cipher_log_level = NONE;");
     let res = conn.execute_batch(&pragma);
     pragma.clear();
     res?;
@@ -242,14 +265,9 @@ where
     res
 }
 
-fn copy_file_0600(src: &Path, dst: &Path) -> io::Result<()> {
+fn copy_file_private(src: &Path, dst: &Path) -> io::Result<()> {
     let mut fin = fs::File::open(src)?;
-    let mut fout = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(dst)?;
-    fs::set_permissions(dst, fs::Permissions::from_mode(0o600))?;
+    let mut fout = platform::create_private_file(dst)?;
     io::copy(&mut fin, &mut fout)?;
     Ok(())
 }
@@ -258,10 +276,26 @@ fn open_direct_connection(
     db_path: &Path,
     key_hex: &Zeroizing<String>,
 ) -> rusqlite::Result<Connection> {
-    let uri = format!(
-        "file:{}?mode=ro&readonly_shm=1",
-        encode_sqlite_uri_path(db_path)
-    );
+    // Even in read-only mode SQLite creates a missing -wal next to the archive. Without
+    // both live sidecar files, report "cannot open" so the caller reads a private copy.
+    let sidecar = |suffix: &str| {
+        db_path
+            .with_file_name(format!("{DB_NAME}{suffix}"))
+            .exists()
+    };
+    if !sidecar("-wal") || !sidecar("-shm") {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+            None,
+        ));
+    }
+
+    let encoded = encode_sqlite_uri_path(db_path);
+    let uri = if cfg!(windows) {
+        format!("file://{encoded}?mode=ro&readonly_shm=1")
+    } else {
+        format!("file:{encoded}?mode=ro&readonly_shm=1")
+    };
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_URI
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -279,12 +313,14 @@ where
     F: Fn(&Connection) -> Result<T, QueryError<E>>,
 {
     let guard = TempDirGuard::create().map_err(|e| Err(DbError::Io(e.to_string())))?;
-    for suffix in ["", "-wal", "-shm"] {
+    // Copy only archive.db and -wal; SQLite rebuilds -shm from the WAL (and on Windows
+    // -shm holds mandatory byte-range locks).
+    for suffix in ["", "-wal"] {
         let fname = format!("{DB_NAME}{suffix}");
         let src = source_dir.join(&fname);
         if src.exists() {
             let dst = guard.path().join(&fname);
-            copy_file_0600(&src, &dst).map_err(|e| Err(DbError::Io(e.to_string())))?;
+            copy_file_private(&src, &dst).map_err(|e| Err(DbError::Io(e.to_string())))?;
         }
     }
     let copy_db = guard.path().join(DB_NAME);
@@ -317,10 +353,11 @@ where
 
 /// Execute all queries in a single read transaction against `source_dir/archive.db`.
 ///
-/// Primary route: direct read-only URI (`?mode=ro&readonly_shm=1`) without copying.
-/// Fallback route (only on CANTOPEN / BUSY / READONLY): copies `archive.db` (+ `-wal`, `-shm`)
-/// into a fresh 0700 temp dir with 0600 files, runs queries with `query_only = ON`,
-/// and always removes the temp dir via RAII.
+/// Primary route, when `-wal` and `-shm` exist (ZapFast is running): direct read-only URI
+/// (`?mode=ro&readonly_shm=1`) without copying.
+/// Fallback route (only on CANTOPEN / BUSY / READONLY): copies `archive.db` (+ `-wal`)
+/// into a fresh private temp dir, runs queries with `query_only = ON`, and always removes
+/// the temp dir via RAII.
 pub fn with_archive<T, E, F>(
     source_dir: &Path,
     key_hex: &Zeroizing<String>,
@@ -369,20 +406,34 @@ pub enum SessionError<E> {
     App(E),
 }
 
+const KEEP_OPEN: bool = cfg!(not(windows));
+
+#[cfg(not(windows))]
+fn file_id(meta: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(windows)]
+fn file_id(_meta: &fs::Metadata) -> (u64, u64) {
+    (0, 0)
+}
+
 struct OpenDirect {
     conn: Connection,
     dev: u64,
     ino: u64,
 }
 
-/// Persistent lazy read-only session over `archive.db` for the MCP server.
+/// Lazy read-only session over `archive.db` for the MCP server.
 ///
 /// - Opens lazily on the first tool call; never caches failures or retains the key.
-/// - Keeps a direct read-only connection open between calls, running each call in a
-///   short `BEGIN DEFERRED` / `ROLLBACK` read transaction so new WAL commits are visible
-///   and ZapFast's WAL checkpointing is never blocked between calls.
-/// - Reopens (at most once per call) if `archive.db`'s `(dev, ino)` changed or if the
-///   existing connection returns a SQLite error.
+/// - On Linux, keeps a direct read-only connection open between calls, running each call
+///   in a short `BEGIN DEFERRED` / `ROLLBACK` read transaction so new WAL commits are
+///   visible and ZapFast's WAL checkpointing is never blocked, and reopens (at most once
+///   per call) if `archive.db`'s `(dev, ino)` changed or the connection errors.
+/// - On Windows, opens and closes the connection per call so ZapFast is never blocked
+///   from renaming or deleting `archive.db`.
 /// - If the direct route needs the encrypted temp-copy fallback, uses it per call and
 ///   immediately deletes the temporary copy.
 #[derive(Default)]
@@ -417,7 +468,7 @@ impl ArchiveSession {
                 return Err(SessionError::MissingArchive);
             }
         };
-        let (dev, ino) = (meta.dev(), meta.ino());
+        let (dev, ino) = file_id(&meta);
 
         // Fast path: reuse existing direct connection if (dev, ino) matches.
         if let Some(ref open) = self.direct {
@@ -441,7 +492,7 @@ impl ArchiveSession {
             Ok(m) => m,
             Err(_) => return Err(SessionError::MissingArchive),
         };
-        let (dev, ino) = (meta.dev(), meta.ino());
+        let (dev, ino) = file_id(&meta);
 
         let key_hex = key_provider(source_dir).map_err(SessionError::Keyring)?;
 
@@ -454,12 +505,16 @@ impl ArchiveSession {
         match direct_open_res {
             Ok((conn, Ok(val))) => {
                 drop(key_hex);
-                self.direct = Some(OpenDirect { conn, dev, ino });
+                if KEEP_OPEN {
+                    self.direct = Some(OpenDirect { conn, dev, ino });
+                }
                 return Ok((val, OpenRoute::Direct));
             }
             Ok((conn, Err(QueryError::App(e)))) => {
                 drop(key_hex);
-                self.direct = Some(OpenDirect { conn, dev, ino });
+                if KEEP_OPEN {
+                    self.direct = Some(OpenDirect { conn, dev, ino });
+                }
                 return Err(SessionError::App(e));
             }
             Ok((_, Err(QueryError::Sqlite(ref e)))) if is_fallback_eligible(e) => {

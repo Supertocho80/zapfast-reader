@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,12 +18,12 @@ use crate::commands::{
     run_command, sender_label, start_of_day,
 };
 use crate::config::{EnvConfig, resolve_config, resolve_timezone, validate_account_id};
-use crate::db::{DB_NAME, OpenRoute, SqlVal, with_archive};
+use crate::db::{DB_NAME, OpenRoute, SqlVal, encode_sqlite_uri_path, with_archive};
 use crate::json::{PyJson, content_text, parse_json};
 use crate::keyring::derive_keyring_username;
 use crate::pytext::{
-    clean, clean_line, most_common, norm, parse_iso_date, py_float_repr, py_strip, redact,
-    safe_name, strip_controls,
+    clean, clean_line, is_windows_reserved, most_common, norm, parse_iso_date, py_float_repr,
+    py_strip, redact, safe_name, strip_controls,
 };
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -501,16 +502,27 @@ fn test_keyring_username_derivation_and_symlink() {
     let real_dir = dir.path().join("state/accounts/1");
     fs::create_dir_all(&real_dir).unwrap();
 
-    let link_dir = dir.path().join("account-link");
-    symlink(&real_dir, &link_dir).unwrap();
-
     let u_real = derive_keyring_username(&real_dir).expect("derive from real dir");
-    let u_link = derive_keyring_username(&link_dir).expect("derive from symlink");
 
-    assert_eq!(
-        u_real, u_link,
-        "symlink must derive the exact same keyring username"
-    );
+    #[cfg(unix)]
+    {
+        let link_dir = dir.path().join("account-link");
+        symlink(&real_dir, &link_dir).unwrap();
+        let u_link = derive_keyring_username(&link_dir).expect("derive from symlink");
+        assert_eq!(
+            u_real, u_link,
+            "symlink must derive the exact same keyring username"
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            crate::keyring::windows_target_name(&u_real),
+            format!("{u_real}.rocks.zapfast.ZapFast")
+        );
+    }
+
     assert!(u_real.starts_with("archive-"));
     assert_eq!(u_real.len(), "archive-".len() + 64);
 
@@ -554,6 +566,7 @@ fn test_account_validation() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn test_path_precedence_and_empty_env() {
     let base_args = match parse_args(&s(&["--chats"])) {
@@ -688,6 +701,128 @@ fn test_path_precedence_and_empty_env() {
     assert!(resolve_config(&cli_bad_acc, &env_default, Some("UTC")).is_err());
 }
 
+#[cfg(windows)]
+#[test]
+fn test_path_precedence_windows() {
+    let base_args = match parse_args(&s(&["--chats"])) {
+        ParseOutcome::Args(a) => a,
+        other => panic!("{other:?}"),
+    };
+
+    // 1. Default uses LocalAppData\paolino\zapfast\{data,cache}.
+    let env_default = EnvConfig {
+        local_app_data: Some(r"C:\Users\Alice\AppData\Local".into()),
+        ..Default::default()
+    };
+    let cfg = resolve_config(&base_args, &env_default, Some("UTC")).unwrap();
+    assert_eq!(cfg.account, "1");
+    assert_eq!(
+        cfg.state_root,
+        PathBuf::from(r"C:\Users\Alice\AppData\Local\paolino\zapfast\data")
+    );
+    assert_eq!(
+        cfg.account_state_dir,
+        PathBuf::from(r"C:\Users\Alice\AppData\Local\paolino\zapfast\data\accounts\1")
+    );
+    assert_eq!(
+        cfg.cache_dir,
+        PathBuf::from(r"C:\Users\Alice\AppData\Local\paolino\zapfast\cache")
+    );
+
+    // 2. XDG vars are ignored on Windows.
+    let env_xdg = EnvConfig {
+        local_app_data: Some(r"C:\Users\Alice\AppData\Local".into()),
+        xdg_state_home: Some(r"C:\xdg\state".into()),
+        xdg_cache_home: Some(r"C:\xdg\cache".into()),
+        ..Default::default()
+    };
+    let cfg_xdg = resolve_config(&base_args, &env_xdg, Some("UTC")).unwrap();
+    assert_eq!(
+        cfg_xdg.state_root,
+        PathBuf::from(r"C:\Users\Alice\AppData\Local\paolino\zapfast\data")
+    );
+    assert_eq!(
+        cfg_xdg.cache_dir,
+        PathBuf::from(r"C:\Users\Alice\AppData\Local\paolino\zapfast\cache")
+    );
+
+    // 3. ZAPFAST_* env vars override defaults; empty env values count as unset.
+    #[allow(clippy::needless_update)]
+    let env_empty = EnvConfig {
+        local_app_data: Some(r"C:\Users\Alice\AppData\Local".into()),
+        zapfast_account: Some(String::new()),
+        zapfast_state_dir: Some(String::new()),
+        zapfast_cache_dir: Some(String::new()),
+        zapfast_timezone: Some(String::new()),
+        ..Default::default()
+    };
+    let cfg_empty = resolve_config(&base_args, &env_empty, Some("Europe/London")).unwrap();
+    assert_eq!(cfg_empty.account, "1");
+    assert_eq!(
+        cfg_empty.state_root,
+        PathBuf::from(r"C:\Users\Alice\AppData\Local\paolino\zapfast\data")
+    );
+    assert_eq!(
+        cfg_empty.cache_dir,
+        PathBuf::from(r"C:\Users\Alice\AppData\Local\paolino\zapfast\cache")
+    );
+    assert_eq!(cfg_empty.timezone, chrono_tz::Europe::London);
+
+    let env_set = EnvConfig {
+        local_app_data: Some(r"C:\Users\Alice\AppData\Local".into()),
+        zapfast_account: Some("work_2".into()),
+        zapfast_state_dir: Some(r"D:\env-state".into()),
+        zapfast_cache_dir: Some(r"D:\env-cache".into()),
+        ..Default::default()
+    };
+    let cfg_env = resolve_config(&base_args, &env_set, Some("UTC")).unwrap();
+    assert_eq!(cfg_env.account, "work_2");
+    assert_eq!(cfg_env.state_root, PathBuf::from(r"D:\env-state"));
+    assert_eq!(
+        cfg_env.account_state_dir,
+        PathBuf::from(r"D:\env-state\accounts\work_2")
+    );
+    assert_eq!(cfg_env.cache_dir, PathBuf::from(r"D:\env-cache"));
+
+    // 4. CLI options override env vars.
+    let cli_args = match parse_args(&s(&[
+        "--chats",
+        "--account",
+        "personal",
+        "--state-dir",
+        r"E:\cli-state",
+        "--cache-dir",
+        r"E:\cli-cache",
+    ])) {
+        ParseOutcome::Args(a) => a,
+        other => panic!("{other:?}"),
+    };
+    let cfg_cli = resolve_config(&cli_args, &env_set, Some("UTC")).unwrap();
+    assert_eq!(cfg_cli.account, "personal");
+    assert_eq!(cfg_cli.state_root, PathBuf::from(r"E:\cli-state"));
+    assert_eq!(
+        cfg_cli.account_state_dir,
+        PathBuf::from(r"E:\cli-state\accounts\personal")
+    );
+    assert_eq!(cfg_cli.cache_dir, PathBuf::from(r"E:\cli-cache"));
+
+    // 5. Missing LocalAppData returns an error when state/cache dir is not overridden.
+    let env_no_lad = EnvConfig {
+        local_app_data: None,
+        ..Default::default()
+    };
+    let err_state = resolve_config(&base_args, &env_no_lad, Some("UTC")).unwrap_err();
+    assert!(err_state.contains("AppData"), "got: {err_state}");
+
+    let env_no_lad_cache = EnvConfig {
+        local_app_data: None,
+        zapfast_state_dir: Some(r"D:\env-state".into()),
+        ..Default::default()
+    };
+    let err_cache = resolve_config(&base_args, &env_no_lad_cache, Some("UTC")).unwrap_err();
+    assert!(err_cache.contains("AppData"), "got: {err_cache}");
+}
+
 #[test]
 fn test_timezone_resolution_and_formatting() {
     // Precedence: CLI > env > system > UTC.
@@ -819,7 +954,7 @@ fn test_sqlcipher_no_wal_shm_files_unchanged() {
         other => panic!("unexpected parse outcome: {other:?}"),
     };
     let mut out = Vec::new();
-    let _route = run_command(
+    let route = run_command(
         &args,
         None,
         None,
@@ -831,13 +966,23 @@ fn test_sqlcipher_no_wal_shm_files_unchanged() {
     )
     .expect("run_command without -wal/-shm");
 
+    assert_eq!(route, OpenRoute::Copy);
     assert_eq!(before_db, hash_if_exists(&db_path), "archive.db unchanged");
+    assert!(
+        !wal_path.exists(),
+        "must not create -wal next to source archive"
+    );
+    assert!(
+        !shm_path.exists(),
+        "must not create -shm next to source archive"
+    );
 
     let text = String::from_utf8(out).expect("utf8 output");
     assert!(text.contains("Work"), "got: {text}");
     assert!(text.contains("direct"), "got: {text}");
 }
 
+#[cfg(unix)]
 #[test]
 fn test_sqlcipher_readonly_dir_triggers_copy_fallback_with_zero_writes() {
     let dir = TestTempDir::new("ro-fallback");
@@ -936,6 +1081,10 @@ fn test_sqlcipher_wrong_key_and_missing_db() {
                 !msg.contains(WRONG_KEY_HEX),
                 "key must never appear in error"
             );
+            assert!(
+                msg.contains("does not open this archive"),
+                "expected wrong-key hint, got: {msg}"
+            );
         }
         other => panic!("expected Sqlite error on wrong key, got {other:?}"),
     }
@@ -960,17 +1109,16 @@ fn test_attachments_extract_and_search_parity() {
     {
         let writer = Connection::open(&db_path).expect("open writer");
         create_encrypted_schema(&writer, INVENTED_KEY_HEX);
+        let in_cache_json = serde_json::to_string(&in_cache_file.display().to_string()).unwrap();
+        let outside_json = serde_json::to_string(&outside_file.display().to_string()).unwrap();
         let j1 = format!(
-            r#"{{"kind":"document","file_name":"report.pdf","pages":3,"secret_key":"HIDE","media":{{"path":"{}"}}}}"#,
-            in_cache_file.display()
+            r#"{{"kind":"document","file_name":"report.pdf","pages":3,"secret_key":"HIDE","media":{{"path":{in_cache_json}}}}}"#
         );
         let j2 = format!(
-            r#"{{"kind":"document","file_name":"report.pdf","media":{{"path":"{}"}}}}"#,
-            in_cache_file.display()
+            r#"{{"kind":"document","file_name":"report.pdf","media":{{"path":{in_cache_json}}}}}"#
         );
         let j3 = format!(
-            r#"{{"kind":"document","file_name":"outside.txt","media":{{"path":"{}"}}}}"#,
-            outside_file.display()
+            r#"{{"kind":"document","file_name":"outside.txt","media":{{"path":{outside_json}}}}}"#
         );
         let j4 = r#"{"kind":"revoked"}"#;
         writer
@@ -1054,14 +1202,17 @@ fn test_attachments_extract_and_search_parity() {
         "revoked skipped: {text}"
     );
 
-    let dir_mode = fs::metadata(&dest_dir).unwrap().permissions().mode() & 0o777;
-    assert_eq!(dir_mode, 0o700);
-    let f1_mode = fs::metadata(dest_dir.join("report.pdf"))
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(f1_mode, 0o600);
+    #[cfg(unix)]
+    {
+        let dir_mode = fs::metadata(&dest_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let f1_mode = fs::metadata(dest_dir.join("report.pdf"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(f1_mode, 0o600);
+    }
     assert_eq!(fs::read(dest_dir.join("report.pdf")).unwrap(), b"PDFDATA");
     assert_eq!(
         fs::read(dest_dir.join("report (2).pdf")).unwrap(),
@@ -1099,6 +1250,7 @@ fn test_hooks_dir_override() {
     };
     let env = EnvConfig {
         home: Some("/tmp/fake-home".into()),
+        local_app_data: Some(r"C:\fake-local".into()),
         zfr_test_dir: Some("/tmp/custom-test-archive".into()),
         ..Default::default()
     };
@@ -1235,13 +1387,13 @@ fn test_cli_blocks_terminal_escapes_and_finds_captions_and_extracts_long_cjk() {
                 [r#"{"kind":"image","caption":"Sunset over Pyrenees"}"#],
             )
             .unwrap();
+        let cjk_cached_json = serde_json::to_string(&cjk_cached.display().to_string()).unwrap();
         writer
             .execute(
                 "INSERT INTO messages VALUES ('c1', 'u1', 'Eve', 0, 1735000250, ?1)",
                 [format!(
-                    r#"{{"kind":"document","file_name":"{}","caption":"Quarterly report","media":{{"path":"{}"}}}}"#,
-                    long_cjk_name,
-                    cjk_cached.display()
+                    r#"{{"kind":"document","file_name":"{}","caption":"Quarterly report","media":{{"path":{cjk_cached_json}}}}}"#,
+                    long_cjk_name
                 )],
             )
             .unwrap();
@@ -1523,7 +1675,7 @@ fn test_norm_ascii_fast_path_matches_slow_path() {
 
 #[test]
 fn test_harden_process_runs_safely() {
-    crate::harden_process();
+    crate::platform::harden_process();
 }
 
 #[test]
@@ -1562,4 +1714,134 @@ fn test_chat_is_found_by_its_displayed_name() {
         n: 1,
     }];
     assert!(crate::commands::resolve_chat(&chats, "Maria").is_ok());
+}
+
+#[test]
+fn test_is_windows_reserved_and_safe_name_chars() {
+    for reserved in [
+        "con",
+        "CON",
+        "NUL.txt",
+        "com1.tar.gz",
+        "aux ",
+        "LPT\u{00B9}",
+        "PRN",
+        "CONIN$",
+        "CONOUT$",
+        "com\u{00B2}",
+        "lpt\u{00B3}",
+    ] {
+        assert!(
+            is_windows_reserved(reserved),
+            "expected {reserved:?} to be reserved"
+        );
+    }
+    for allowed in ["console.txt", "com10", "nulls", "mycon", "com", "lpt", ""] {
+        assert!(
+            !is_windows_reserved(allowed),
+            "expected {allowed:?} not to be reserved"
+        );
+    }
+
+    assert_eq!(safe_name("a:b?.pdf"), "a_b_.pdf");
+    assert_eq!(safe_name("a<b|c*d\"e>f.txt"), "a_b_c_d_e_f.txt");
+    #[cfg(windows)]
+    assert_eq!(safe_name("CON.txt"), "_CON.txt");
+}
+
+#[test]
+fn test_encode_sqlite_uri_path() {
+    #[cfg(not(windows))]
+    {
+        assert_eq!(
+            encode_sqlite_uri_path(Path::new("/tmp/a b/c#d%e?f/ñ/archive.db")),
+            "/tmp/a b/c%23d%25e%3Ff/%C3%B1/archive.db"
+        );
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(encode_sqlite_uri_path(Path::new(r"C:\a b\x")), "/C:/a b/x");
+        assert_eq!(encode_sqlite_uri_path(Path::new(r"\\?\C:\x")), "/C:/x");
+        assert_eq!(
+            encode_sqlite_uri_path(Path::new(r"C:\dir\a#b%c?d\ñ\archive.db")),
+            "/C:/dir/a%23b%25c%3Fd/%C3%B1/archive.db"
+        );
+    }
+}
+
+#[test]
+fn test_sqlcipher_missing_tables_reports_unrecognized_layout() {
+    let dir = TestTempDir::new("missing-tables");
+    let db_path = dir.path().join(DB_NAME);
+    let key = Zeroizing::new(INVENTED_KEY_HEX.to_string());
+
+    {
+        let writer = Connection::open(&db_path).expect("open writer");
+        writer
+            .execute_batch(&format!(
+                "PRAGMA key = \"x'{INVENTED_KEY_HEX}'\";
+                 CREATE TABLE unrelated (id INTEGER PRIMARY KEY);"
+            ))
+            .expect("create unrelated table");
+    }
+
+    let args = match parse_args(&s(&["--chats"])) {
+        ParseOutcome::Args(a) => a,
+        other => panic!("unexpected parse outcome: {other:?}"),
+    };
+    let mut out = Vec::new();
+    let err = run_command(
+        &args,
+        None,
+        None,
+        Madrid,
+        dir.path(),
+        dir.path(),
+        &key,
+        &mut out,
+    )
+    .expect_err("missing tables should fail");
+
+    match err {
+        AppError::Fail(msg) => {
+            assert!(
+                msg.contains("archive layout is not recognized"),
+                "expected layout error, got: {msg}"
+            );
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[test]
+fn test_sqlcipher_special_chars_in_path_opens_direct_with_live_writer() {
+    let base = TestTempDir::new("special-path");
+    let dir = base.path().join("dir with spaces # % ñ");
+    fs::create_dir_all(&dir).expect("create special char dir");
+    let db_path = dir.join(DB_NAME);
+    let key = Zeroizing::new(INVENTED_KEY_HEX.to_string());
+
+    let writer = Connection::open(&db_path).expect("open writer");
+    create_encrypted_schema(&writer, INVENTED_KEY_HEX);
+    writer
+        .execute_batch(
+            "PRAGMA wal_autocheckpoint = 0;
+             INSERT INTO chats VALUES ('c1', 'Special', 'direct', 1735000000);
+             INSERT INTO messages VALUES ('c1', 'u1', 'Ana', 0, 1735000000, '{\"kind\":\"text\",\"text\":\"Hello special path\"}');",
+        )
+        .expect("insert data");
+
+    let args = match parse_args(&s(&["--chat", "Special"])) {
+        ParseOutcome::Args(a) => a,
+        other => panic!("unexpected parse outcome: {other:?}"),
+    };
+    let mut out = Vec::new();
+    let route = run_command(&args, None, None, Madrid, &dir, &dir, &key, &mut out)
+        .expect("run_command on special path");
+
+    assert_eq!(route, OpenRoute::Direct);
+    let text = String::from_utf8(out).expect("utf8 output");
+    assert!(text.contains("Ana: Hello special path"), "got: {text}");
+
+    drop(writer);
 }

@@ -87,11 +87,11 @@ fn test_zapfast_mcp_binary_e2e_stdio() {
             [r#"{"kind":"text","text":"Hello from 12345@s.whatsapp.net!"}"#],
         )
         .unwrap();
+        let downloaded_json = serde_json::to_string(&downloaded.display().to_string()).unwrap();
         conn.execute(
             "INSERT INTO messages VALUES ('c1', 'me', NULL, 1, 1736935200, ?1)",
             [format!(
-                r#"{{"kind":"document","file_name":"notes.pdf","media_key":"SECRET","media":{{"path":"{}"}}}}"#,
-                downloaded.display()
+                r#"{{"kind":"document","file_name":"notes.pdf","media_key":"SECRET","media":{{"path":{downloaded_json}}}}}"#
             )],
         )
         .unwrap();
@@ -207,6 +207,23 @@ fn test_zapfast_mcp_binary_e2e_stdio() {
         true
     );
 
+    // 8. Request terminated with CRLF ("\r\n") must be answered cleanly.
+    write!(
+        stdin,
+        "{}\r\n",
+        json!({"jsonrpc": "2.0", "id": 7, "method": "ping"})
+    )
+    .expect("write CRLF request");
+    stdin.flush().expect("flush CRLF request");
+    let mut crlf_line = String::new();
+    let n = reader
+        .read_line(&mut crlf_line)
+        .expect("read CRLF response");
+    assert!(n > 0, "unexpected EOF on CRLF request");
+    let crlf_resp: Value = serde_json::from_str(&crlf_line).expect("valid JSON-RPC response");
+    assert_eq!(crlf_resp["id"], 7);
+    assert_eq!(crlf_resp["result"], json!({}));
+
     // Close stdin -> clean exit on EOF.
     drop(stdin);
     let output = child.wait_with_output().expect("wait for zapfast-mcp");
@@ -223,4 +240,89 @@ fn test_zapfast_mcp_binary_e2e_stdio() {
 
     // Source archive file unchanged.
     assert_eq!(fs::read(&db_path).unwrap(), before_bytes);
+}
+
+#[test]
+fn test_mcp_tool_schema_contract() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let dir = TempDir::new("schema-contract");
+    let bin = env!("CARGO_BIN_EXE_zapfast-mcp");
+    let mut child = Command::new(bin)
+        .args(["--cache-dir"])
+        .arg(dir.path())
+        .args(["--timezone", "UTC"])
+        .env("ZFR_TEST_DIR", dir.path())
+        .env("ZFR_TEST_KEY_HEX", TEST_KEY_HEX)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn zapfast-mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    let list = send_recv(
+        &mut stdin,
+        &mut reader,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    );
+    drop(stdin);
+    let output = child.wait_with_output().expect("wait for zapfast-mcp");
+    assert!(output.status.success(), "got {:?}", output.status);
+
+    let tools = list["result"]["tools"]
+        .as_array()
+        .expect("tools must be an array");
+
+    let mut actual: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
+    for tool in tools {
+        let name = tool["name"].as_str().expect("tool name").to_string();
+        let schema = &tool["inputSchema"];
+        let required: BTreeSet<String> = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|v| v.as_str().expect("required item").to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let props: BTreeSet<String> = schema["properties"]
+            .as_object()
+            .expect("properties object")
+            .keys()
+            .cloned()
+            .collect();
+        actual.insert(name, (required, props));
+    }
+
+    let set =
+        |items: &[&str]| -> BTreeSet<String> { items.iter().map(|s| (*s).to_string()).collect() };
+
+    let expected: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::from([
+        (
+            "list_chats".to_string(),
+            (set(&[]), set(&["groups_only", "limit"])),
+        ),
+        (
+            "read_chat".to_string(),
+            (set(&["chat"]), set(&["chat", "today", "since", "last"])),
+        ),
+        (
+            "search_messages".to_string(),
+            (
+                set(&["query"]),
+                set(&["query", "chat", "today", "since", "last"]),
+            ),
+        ),
+        (
+            "list_attachments".to_string(),
+            (set(&[]), set(&["chat", "name", "today", "since", "last"])),
+        ),
+    ]);
+
+    assert_eq!(actual, expected);
 }

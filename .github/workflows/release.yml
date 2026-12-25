@@ -56,7 +56,7 @@ jobs:
       - name: Build release binaries (bundled)
         run: cargo build --release --locked --no-default-features --features bundled
 
-      - name: Package release archive and checksums
+      - name: Package release archive
         run: |
           mkdir -p dist
           ARCHIVE="zapfast-reader-${VERSION}-x86_64-linux.tar.gz"
@@ -69,8 +69,6 @@ jobs:
           install -Dm644 THIRD-PARTY-LICENSES.txt "dist/${STAGE}/THIRD-PARTY-LICENSES.txt"
           tar -C dist -czf "dist/${ARCHIVE}" "${STAGE}"
           rm -rf "dist/${STAGE}"
-          (cd dist && sha256sum "${ARCHIVE}" > SHA256SUMS)
-          cat dist/SHA256SUMS
 
       - name: Upload release artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -78,22 +76,104 @@ jobs:
           name: release-x86_64-linux
           path: dist/
 
+  build-windows:
+    name: Build x86_64-windows (bundled)
+    runs-on: windows-2025
+    env:
+      OPENSSL_SRC_PERL: 'C:\Strawberry\perl\bin\perl.exe'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Extract and verify version
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ -z "$VERSION" ]; then
+            echo "Could not determine version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [ "$REF_TYPE" = "tag" ] && [ "$REF_NAME" != "v$VERSION" ]; then
+            echo "Tag '$REF_NAME' does not match Cargo.toml version 'v$VERSION'" >&2
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain
+        shell: pwsh
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Run tests (bundled)
+        shell: pwsh
+        run: cargo test --locked --no-default-features --features bundled
+
+      - name: Run tests (bundled + test-hooks)
+        shell: pwsh
+        run: cargo test --locked --no-default-features --features bundled,test-hooks
+
+      - name: Build release binaries (bundled)
+        shell: pwsh
+        run: cargo build --release --locked --no-default-features --features bundled
+
+      - name: Verify release binaries run
+        shell: bash
+        run: |
+          ./target/release/zapfast-reader.exe --version
+          ./target/release/zapfast-mcp.exe --version
+
+      - name: Package release archive
+        shell: pwsh
+        run: |
+          $stage = "zapfast-reader-$env:VERSION-x86_64-windows"
+          $archive = "$stage.zip"
+          New-Item -ItemType Directory -Force -Path "dist/$stage" | Out-Null
+          Copy-Item target/release/zapfast-reader.exe "dist/$stage/zapfast-reader.exe"
+          Copy-Item target/release/zapfast-mcp.exe "dist/$stage/zapfast-mcp.exe"
+          Copy-Item README.md "dist/$stage/README.md"
+          Copy-Item LICENSE "dist/$stage/LICENSE"
+          Copy-Item THIRD-PARTY-LICENSES.txt "dist/$stage/THIRD-PARTY-LICENSES.txt"
+          Compress-Archive -Path "dist/$stage" -DestinationPath "dist/$archive" -Force
+          Remove-Item -Recurse -Force "dist/$stage"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-x86_64-windows
+          path: dist/
+
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, build-windows]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
-      - name: Download release artifact
+      - name: Download Linux release artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-x86_64-linux
           path: dist/
 
-      - name: Verify checksums
+      - name: Download Windows release artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-x86_64-windows
+          path: dist/
+
+      - name: Generate and verify checksums
         run: |
+          (cd dist && sha256sum zapfast-reader-*.tar.gz zapfast-reader-*.zip > SHA256SUMS)
+          cat dist/SHA256SUMS
           (cd dist && sha256sum -c SHA256SUMS)
 
       - name: Create GitHub Release
@@ -102,7 +182,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" dist/zapfast-reader-*.tar.gz dist/SHA256SUMS \
+          gh release create "$TAG" dist/zapfast-reader-*.tar.gz dist/zapfast-reader-*.zip dist/SHA256SUMS \
             --verify-tag \
             --title "$TAG" \
             --generate-notes

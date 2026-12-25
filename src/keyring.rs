@@ -1,10 +1,7 @@
-use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::Path;
 
-use secret_service::EncryptionType;
-use secret_service::blocking::SecretService;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -28,7 +25,11 @@ impl fmt::Display for KeyringError {
                 "could not resolve the ZapFast account state directory; check --state-dir and --account"
             }
             KeyringError::CannotConnect => {
-                "could not connect to the Secret Service keyring; make sure a keyring daemon is running"
+                if cfg!(windows) {
+                    "could not access Windows Credential Manager; run this from your normal desktop session (not SSH or a service)"
+                } else {
+                    "could not connect to the Secret Service keyring; make sure a keyring daemon is running"
+                }
             }
             KeyringError::NoEntry => {
                 "no archive key found in the OS keyring for this account; make sure ZapFast is linked and check --state-dir / --account"
@@ -75,14 +76,16 @@ pub fn derive_keyring_username(account_state_dir: &Path) -> Result<String, Keyri
     Ok(username)
 }
 
-/// Read the 32-byte archive key from Secret Service over D-Bus using a DH-encrypted
-/// session. Never unlocks or triggers prompts; never leaks library error details.
-pub fn get_key_hex(account_state_dir: &Path) -> Result<Zeroizing<String>, KeyringError> {
-    let username = derive_keyring_username(account_state_dir)?;
+#[cfg(not(windows))]
+fn read_secret(username: &str) -> Result<Zeroizing<Vec<u8>>, KeyringError> {
+    use std::collections::HashMap;
+
+    use secret_service::EncryptionType;
+    use secret_service::blocking::SecretService;
 
     let ss = SecretService::connect(EncryptionType::Dh).map_err(|_| KeyringError::CannotConnect)?;
 
-    let attrs = HashMap::from([("service", SECRET_SERVICE), ("username", username.as_str())]);
+    let attrs = HashMap::from([("service", SECRET_SERVICE), ("username", username)]);
     let result = ss
         .search_items(attrs)
         .map_err(|_| KeyringError::CannotConnect)?;
@@ -99,7 +102,72 @@ pub fn get_key_hex(account_state_dir: &Path) -> Result<Zeroizing<String>, Keyrin
     }
 
     let item = &result.unlocked[0];
-    let raw = Zeroizing::new(item.get_secret().map_err(|_| KeyringError::ReadFailed)?);
+    Ok(Zeroizing::new(
+        item.get_secret().map_err(|_| KeyringError::ReadFailed)?,
+    ))
+}
+
+/// Build the Windows Credential Manager target name for a ZapFast account username.
+#[cfg(windows)]
+pub fn windows_target_name(username: &str) -> String {
+    format!("{username}.{SECRET_SERVICE}")
+}
+
+#[cfg(windows)]
+fn read_secret(username: &str) -> Result<Zeroizing<Vec<u8>>, KeyringError> {
+    use windows_sys::Win32::Foundation::{
+        ERROR_NO_SUCH_LOGON_SESSION, ERROR_NOT_FOUND, GetLastError,
+    };
+    use windows_sys::Win32::Security::Credentials::{
+        CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW,
+    };
+    use zeroize::Zeroize;
+
+    let target = windows_target_name(username);
+    let target_wide: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut cred_ptr: *mut CREDENTIALW = std::ptr::null_mut();
+
+    // SAFETY: target_wide is NUL-terminated UTF-16; cred_ptr receives an OS-allocated credential.
+    let ok = unsafe { CredReadW(target_wide.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred_ptr) };
+    if ok == 0 {
+        // SAFETY: GetLastError is always safe immediately after a failed Win32 call.
+        let err = unsafe { GetLastError() };
+        return Err(match err {
+            ERROR_NOT_FOUND => KeyringError::NoEntry,
+            ERROR_NO_SUCH_LOGON_SESSION => KeyringError::CannotConnect,
+            _ => KeyringError::ReadFailed,
+        });
+    }
+    if cred_ptr.is_null() {
+        return Err(KeyringError::ReadFailed);
+    }
+
+    // SAFETY: CredReadW succeeded and returned a valid non-null CREDENTIALW pointer.
+    let raw = unsafe {
+        let cred = &*cred_ptr;
+        let out = if !cred.CredentialBlob.is_null() && cred.CredentialBlobSize > 0 {
+            let blob = std::slice::from_raw_parts_mut(
+                cred.CredentialBlob,
+                cred.CredentialBlobSize as usize,
+            );
+            let copy = Zeroizing::new(blob.to_vec());
+            blob.zeroize();
+            copy
+        } else {
+            Zeroizing::new(Vec::new())
+        };
+        CredFree(cred_ptr.cast());
+        out
+    };
+
+    Ok(raw)
+}
+
+/// Read the 32-byte archive key from the OS keyring.
+/// Never unlocks or triggers prompts; never leaks library error details.
+pub fn get_key_hex(account_state_dir: &Path) -> Result<Zeroizing<String>, KeyringError> {
+    let username = derive_keyring_username(account_state_dir)?;
+    let raw = read_secret(&username)?;
 
     if raw.len() != 32 {
         return Err(KeyringError::InvalidKeyLength);

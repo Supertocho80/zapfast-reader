@@ -4,7 +4,7 @@ use chrono_tz::Tz;
 
 use crate::cli::Args;
 use crate::db::DB_NAME;
-use crate::pytext::current_user_home;
+use crate::platform;
 
 pub const DEFAULT_ACCOUNT: &str = "1";
 
@@ -19,6 +19,7 @@ pub struct EnvConfig {
     pub xdg_state_home: Option<String>,
     pub xdg_cache_home: Option<String>,
     pub home: Option<String>,
+    pub local_app_data: Option<String>,
     #[cfg(feature = "test-hooks")]
     pub zfr_test_dir: Option<String>,
     #[cfg(feature = "test-hooks")]
@@ -27,10 +28,6 @@ pub struct EnvConfig {
 
 impl EnvConfig {
     pub fn from_process_env() -> Self {
-        let home = std::env::var("HOME")
-            .ok()
-            .filter(|h| !h.is_empty())
-            .or_else(current_user_home);
         Self {
             zapfast_account: std::env::var("ZAPFAST_ACCOUNT").ok(),
             zapfast_state_dir: std::env::var("ZAPFAST_STATE_DIR").ok(),
@@ -38,7 +35,8 @@ impl EnvConfig {
             zapfast_timezone: std::env::var("ZAPFAST_TIMEZONE").ok(),
             xdg_state_home: std::env::var("XDG_STATE_HOME").ok(),
             xdg_cache_home: std::env::var("XDG_CACHE_HOME").ok(),
-            home,
+            home: platform::home_dir(),
+            local_app_data: platform::local_app_data(),
             #[cfg(feature = "test-hooks")]
             zfr_test_dir: std::env::var("ZFR_TEST_DIR").ok(),
             #[cfg(feature = "test-hooks")]
@@ -82,7 +80,11 @@ pub fn validate_account_id(id: &str) -> Result<(), String> {
 
 fn expand_tilde(raw: &str, home: Option<&str>) -> PathBuf {
     if let Some(home_str) = home {
-        let trimmed = home_str.trim_end_matches('/');
+        let trimmed = if cfg!(windows) {
+            home_str.trim_end_matches(['/', '\\'])
+        } else {
+            home_str.trim_end_matches('/')
+        };
         if raw == "~" {
             return if trimmed.is_empty() {
                 PathBuf::from("/")
@@ -90,7 +92,14 @@ fn expand_tilde(raw: &str, home: Option<&str>) -> PathBuf {
                 PathBuf::from(trimmed)
             };
         }
-        if let Some(rest) = raw.strip_prefix("~/") {
+        let rest = raw.strip_prefix("~/").or_else(|| {
+            if cfg!(windows) {
+                raw.strip_prefix("~\\")
+            } else {
+                None
+            }
+        });
+        if let Some(rest) = rest {
             return if trimmed.is_empty() {
                 PathBuf::from("/").join(rest)
             } else {
@@ -168,6 +177,15 @@ pub fn resolve_config_opts(
         expand_tilde(opt, home)
     } else if let Some(ev) = non_empty(env.zapfast_state_dir.as_deref()) {
         expand_tilde(ev, home)
+    } else if cfg!(windows) {
+        let lad = non_empty(env.local_app_data.as_deref()).ok_or_else(|| {
+            "could not determine the local AppData directory; pass --state-dir or set ZAPFAST_STATE_DIR"
+                .to_string()
+        })?;
+        PathBuf::from(lad)
+            .join("paolino")
+            .join("zapfast")
+            .join("data")
     } else if let Some(xdg) = non_empty(env.xdg_state_home.as_deref())
         && Path::new(xdg).is_absolute()
     {
@@ -196,6 +214,15 @@ pub fn resolve_config_opts(
         expand_tilde(opt, home)
     } else if let Some(ev) = non_empty(env.zapfast_cache_dir.as_deref()) {
         expand_tilde(ev, home)
+    } else if cfg!(windows) {
+        let lad = non_empty(env.local_app_data.as_deref()).ok_or_else(|| {
+            "could not determine the local AppData directory; pass --cache-dir or set ZAPFAST_CACHE_DIR"
+                .to_string()
+        })?;
+        PathBuf::from(lad)
+            .join("paolino")
+            .join("zapfast")
+            .join("cache")
     } else if let Some(xdg) = non_empty(env.xdg_cache_home.as_deref())
         && Path::new(xdg).is_absolute()
     {
