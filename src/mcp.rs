@@ -16,7 +16,8 @@ use crate::commands::{
     safe_scalar_metadata, sender_label, ts_to_iso8601,
 };
 use crate::config::{
-    ConfigOpts, EnvConfig, ResolvedConfig, detect_system_timezone, resolve_config_opts,
+    ConfigOpts, EnvConfig, ResolvedConfig, detect_system_timezone, missing_archive_message,
+    resolve_config_opts,
 };
 use crate::db::{ArchiveSession, QueryError, SessionError, SqlVal};
 use crate::json::PyJson;
@@ -706,11 +707,9 @@ fn format_chat_lookup_error(err: ChatLookupError, tz: Tz) -> Value {
     }))
 }
 
-fn format_session_error(err: SessionError<ChatLookupError>, tz: Tz) -> Value {
+fn format_session_error(err: SessionError<ChatLookupError>, tz: Tz, cfg: &ResolvedConfig) -> Value {
     match err {
-        SessionError::MissingArchive => tool_error_msg(
-            "archive.db not found for the configured account; check --state-dir and --account",
-        ),
+        SessionError::MissingArchive => tool_error_msg(&missing_archive_message(cfg, false)),
         SessionError::Keyring(e) => tool_error_msg(&e.to_string()),
         SessionError::Sqlite(msg) => tool_error_msg(&msg),
         SessionError::Io(_) => tool_error_msg("I/O error while reading the archive"),
@@ -905,7 +904,7 @@ where
 
         let (chats, _route) = match res {
             Ok(v) => v,
-            Err(e) => return format_session_error(e, tz),
+            Err(e) => return format_session_error(e, tz, &self.cfg),
         };
 
         let total = chats.len();
@@ -958,7 +957,7 @@ where
             _route,
         ) = match res {
             Ok(v) => v,
-            Err(e) => return format_session_error(e, tz),
+            Err(e) => return format_session_error(e, tz, &self.cfg),
         };
 
         let messages: Vec<ReadMessageEntry> = rows
@@ -1020,7 +1019,7 @@ where
             _route,
         ) = match res {
             Ok(v) => v,
-            Err(e) => return format_session_error(e, tz),
+            Err(e) => return format_session_error(e, tz, &self.cfg),
         };
 
         let chat_names: std::collections::HashMap<&SqlVal, &str> =
@@ -1092,7 +1091,7 @@ where
             _route,
         ) = match res {
             Ok(v) => v,
-            Err(e) => return format_session_error(e, tz),
+            Err(e) => return format_session_error(e, tz, &self.cfg),
         };
 
         let chat_names: std::collections::HashMap<&SqlVal, &str> =

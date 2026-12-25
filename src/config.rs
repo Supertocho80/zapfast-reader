@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono_tz::Tz;
@@ -151,6 +152,59 @@ pub struct ConfigOpts {
     pub timezone: Option<String>,
 }
 
+/// Return sorted valid account IDs under `<state_root>/accounts/` that contain `archive.db`.
+pub fn find_accounts_with_archive(state_root: &Path) -> Vec<String> {
+    let accounts_dir = state_root.join("accounts");
+    let Ok(entries) = fs::read_dir(&accounts_dir) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(id) = name.to_str() else {
+            continue;
+        };
+        if validate_account_id(id).is_ok() && entry.path().join(DB_NAME).exists() {
+            ids.push(id.to_string());
+        }
+    }
+    ids.sort();
+    ids
+}
+
+/// Format a clear error message when `archive.db` is missing for `cfg`.
+///
+/// When `include_paths` is `false` (used by MCP), local filesystem paths are omitted.
+pub fn missing_archive_message(cfg: &ResolvedConfig, include_paths: bool) -> String {
+    if !cfg.state_root.exists() {
+        if include_paths {
+            return format!(
+                "archive.db not found: ZapFast data not found in {}; install ZapFast, open it, link WhatsApp, and run as the same user (or pass --state-dir)",
+                cfg.state_root.display()
+            );
+        }
+        return "archive.db not found: ZapFast data not found; install ZapFast, open it, link WhatsApp, and run as the same user (or configure --state-dir)".to_string();
+    }
+
+    let accounts = find_accounts_with_archive(&cfg.state_root);
+    if !accounts.is_empty() {
+        return format!(
+            "archive.db not found for account '{}'; other accounts have archive.db ({}): use --account to select one",
+            cfg.account,
+            accounts.join(", ")
+        );
+    }
+
+    if include_paths {
+        format!(
+            "archive.db not found in {}; ZapFast data found, but no archive exists yet: open ZapFast and link an account (or use --state-dir / --account)",
+            cfg.account_state_dir.display()
+        )
+    } else {
+        "archive.db not found; ZapFast data found, but no archive exists yet: open ZapFast and link an account (or check --state-dir and --account)".to_string()
+    }
+}
+
 /// Resolve account, paths, and timezone from configuration options, environment, and system timezone.
 /// Precedence for all settings: CLI option > environment (empty counts as unset) > default.
 pub fn resolve_config_opts(
@@ -158,14 +212,14 @@ pub fn resolve_config_opts(
     env: &EnvConfig,
     system_tz: Option<&str>,
 ) -> Result<ResolvedConfig, String> {
-    let account = if let Some(opt) = opts.account.as_deref() {
+    let explicit_account = if let Some(opt) = opts.account.as_deref() {
         validate_account_id(opt)?;
-        opt.to_string()
+        Some(opt.to_string())
     } else if let Some(ev) = non_empty(env.zapfast_account.as_deref()) {
         validate_account_id(ev)?;
-        ev.to_string()
+        Some(ev.to_string())
     } else {
-        DEFAULT_ACCOUNT.to_string()
+        None
     };
 
     let home = non_empty(env.home.as_deref());
@@ -196,6 +250,24 @@ pub fn resolve_config_opts(
                 .to_string()
         })?;
         PathBuf::from(h).join(".local/state/zapfast")
+    };
+
+    let account = if let Some(acc) = explicit_account {
+        acc
+    } else if state_root
+        .join("accounts")
+        .join(DEFAULT_ACCOUNT)
+        .join(DB_NAME)
+        .exists()
+    {
+        DEFAULT_ACCOUNT.to_string()
+    } else {
+        let found = find_accounts_with_archive(&state_root);
+        if found.len() == 1 {
+            found.into_iter().next().unwrap()
+        } else {
+            DEFAULT_ACCOUNT.to_string()
+        }
     };
 
     #[allow(unused_mut)]

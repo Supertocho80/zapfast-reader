@@ -95,11 +95,17 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use std::fs::{self, File, OpenOptions};
+    use std::fs::{File, OpenOptions};
     use std::io;
+    use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
 
-    use windows_sys::Win32::Foundation::S_OK;
+    use windows_sys::Win32::Foundation::{LocalFree, S_OK};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::System::Diagnostics::Debug::{
         SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
@@ -164,7 +170,60 @@ mod imp {
     }
 
     pub fn create_private_dir(path: &Path) -> io::Result<()> {
-        fs::create_dir(path)
+        let mut wide_path: Vec<u16> = Vec::new();
+        for unit in path.as_os_str().encode_wide() {
+            if unit == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "path contains interior NUL byte",
+                ));
+            }
+            wide_path.push(unit);
+        }
+        wide_path.push(0);
+
+        let sddl: Vec<u16> = "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)\0"
+            .encode_utf16()
+            .collect();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+
+        // SAFETY: sddl is a valid NUL-terminated UTF-16 SDDL string; sd receives an
+        // OS-allocated security descriptor freed with LocalFree below.
+        let sd_ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if sd_ok == 0 || sd.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+
+        // SAFETY: wide_path is NUL-terminated UTF-16 and sa references the valid sd.
+        let created = unsafe { CreateDirectoryW(wide_path.as_ptr(), &sa) };
+        let err = if created == 0 {
+            Some(io::Error::last_os_error())
+        } else {
+            None
+        };
+
+        // SAFETY: sd was allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+        unsafe {
+            LocalFree(sd);
+        }
+
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     pub fn create_private_file(path: &Path) -> io::Result<File> {
@@ -192,12 +251,12 @@ pub fn local_app_data() -> Option<String> {
     imp::local_app_data()
 }
 
-/// Create a new directory restricted to the current user (0700 on Unix; inherited ACL on Windows).
+/// Create a new directory restricted to the current user (0700 on Unix; explicit protected DACL on Windows).
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
     imp::create_private_dir(path)
 }
 
-/// Create a new file restricted to the current user (0600 on Unix; inherited ACL on Windows).
+/// Create a new file restricted to the current user (0600 on Unix; inherits parent ACL on Windows).
 pub fn create_private_file(path: &Path) -> io::Result<File> {
     imp::create_private_file(path)
 }

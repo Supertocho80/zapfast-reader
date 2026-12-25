@@ -24,7 +24,7 @@ use std::process::ExitCode;
 
 use crate::cli::{HELP_TEXT, ParseOutcome, VERSION_TEXT, parse_args};
 use crate::commands::{AppError, range_from_args, run_command};
-use crate::config::{EnvConfig, detect_system_timezone, resolve_config};
+use crate::config::{EnvConfig, detect_system_timezone, missing_archive_message, resolve_config};
 #[cfg(not(feature = "test-hooks"))]
 use crate::keyring::get_key_hex;
 #[cfg(feature = "test-hooks")]
@@ -76,8 +76,8 @@ pub fn run_with_env(raw_args: &[String], env: &EnvConfig, system_tz: Option<&str
     if !archive_path.exists() {
         let _ = writeln!(
             io::stderr().lock(),
-            "error: archive.db not found in {}; use --state-dir or --account to select a different ZapFast state directory or account",
-            cfg.account_state_dir.display()
+            "error: {}",
+            missing_archive_message(&cfg, true)
         );
         return ExitCode::from(1);
     }

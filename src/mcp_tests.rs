@@ -953,3 +953,76 @@ fn test_mcp_search_finds_captions_and_strips_controls() {
     assert_eq!(items[1]["file_name"], "budget 2025.pdf");
     assert!(!att.to_string().contains("\\u001b"));
 }
+
+#[test]
+fn test_mcp_missing_archive_error_variants_omit_paths() {
+    let dir = TempDir::new("missing-variants");
+    let cache = dir.path().join("cache");
+
+    // (a) State root does not exist.
+    let missing_root = dir.path().join("does-not-exist");
+    let cfg_a = ResolvedConfig {
+        account: "1".to_string(),
+        state_root: missing_root.clone(),
+        account_state_dir: missing_root.join("accounts").join("1"),
+        cache_dir: cache.clone(),
+        timezone: chrono_tz::UTC,
+    };
+    let mut server_a = McpServer::new(cfg_a, ok_key);
+    let res_a = call_tool(&mut server_a, "list_chats", json!({}));
+    assert_eq!(res_a["isError"], true);
+    let msg_a = res_a["errorPayload"]["error"].as_str().unwrap();
+    assert!(msg_a.contains("archive.db not found"), "got: {msg_a}");
+    assert!(msg_a.contains("ZapFast data not found"), "got: {msg_a}");
+    assert!(
+        !msg_a.contains(&missing_root.to_string_lossy().into_owned()),
+        "path leaked: {msg_a}"
+    );
+
+    // (b) Multiple accounts have archive.db.
+    let multi_root = dir.path().join("multi");
+    fs::create_dir_all(multi_root.join("accounts").join("acc1")).unwrap();
+    fs::write(multi_root.join("accounts").join("acc1").join(DB_NAME), b"").unwrap();
+    fs::create_dir_all(multi_root.join("accounts").join("acc2")).unwrap();
+    fs::write(multi_root.join("accounts").join("acc2").join(DB_NAME), b"").unwrap();
+    let cfg_b = ResolvedConfig {
+        account: "1".to_string(),
+        state_root: multi_root.clone(),
+        account_state_dir: multi_root.join("accounts").join("1"),
+        cache_dir: cache.clone(),
+        timezone: chrono_tz::UTC,
+    };
+    let mut server_b = McpServer::new(cfg_b, ok_key);
+    let res_b = call_tool(&mut server_b, "list_chats", json!({}));
+    assert_eq!(res_b["isError"], true);
+    let msg_b = res_b["errorPayload"]["error"].as_str().unwrap();
+    assert!(msg_b.contains("archive.db not found"), "got: {msg_b}");
+    assert!(msg_b.contains("acc1"), "got: {msg_b}");
+    assert!(msg_b.contains("acc2"), "got: {msg_b}");
+    assert!(msg_b.contains("--account"), "got: {msg_b}");
+    assert!(
+        !msg_b.contains(&multi_root.to_string_lossy().into_owned()),
+        "path leaked: {msg_b}"
+    );
+
+    // (c) State root exists, no archive yet.
+    let empty_root = dir.path().join("empty");
+    fs::create_dir_all(&empty_root).unwrap();
+    let cfg_c = ResolvedConfig {
+        account: "1".to_string(),
+        state_root: empty_root.clone(),
+        account_state_dir: empty_root.join("accounts").join("1"),
+        cache_dir: cache,
+        timezone: chrono_tz::UTC,
+    };
+    let mut server_c = McpServer::new(cfg_c, ok_key);
+    let res_c = call_tool(&mut server_c, "list_chats", json!({}));
+    assert_eq!(res_c["isError"], true);
+    let msg_c = res_c["errorPayload"]["error"].as_str().unwrap();
+    assert!(msg_c.contains("archive.db not found"), "got: {msg_c}");
+    assert!(msg_c.contains("no archive exists yet"), "got: {msg_c}");
+    assert!(
+        !msg_c.contains(&empty_root.to_string_lossy().into_owned()),
+        "path leaked: {msg_c}"
+    );
+}

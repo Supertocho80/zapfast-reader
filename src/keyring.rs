@@ -18,32 +18,47 @@ pub enum KeyringError {
     InvalidKeyLength,
 }
 
-impl fmt::Display for KeyringError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let msg = match self {
+impl KeyringError {
+    pub(crate) fn message_for_platform(&self, windows: bool) -> &'static str {
+        match self {
             KeyringError::CanonicalizeDir => {
                 "could not resolve the ZapFast account state directory; check --state-dir and --account"
             }
             KeyringError::CannotConnect => {
-                if cfg!(windows) {
-                    "could not access Windows Credential Manager; run this from your normal desktop session (not SSH or a service)"
+                if windows {
+                    "could not access Windows Credential Manager; make sure ZapFast is linked, and run as the same Windows user who uses ZapFast from a normal desktop session (not SSH, a service, a scheduled task, or \"Run as another user\" / an administrator account)"
                 } else {
                     "could not connect to the Secret Service keyring; make sure a keyring daemon is running"
                 }
             }
             KeyringError::NoEntry => {
-                "no archive key found in the OS keyring for this account; make sure ZapFast is linked and check --state-dir / --account"
+                if windows {
+                    "no archive key found in Windows Credential Manager for this account; make sure ZapFast is linked, check --state-dir / --account, and run as the same Windows user who uses ZapFast from a normal desktop session (not SSH, a service, a scheduled task, or \"Run as another user\" / an administrator account)"
+                } else {
+                    "no archive key found in the OS keyring for this account; make sure ZapFast is linked and check --state-dir / --account"
+                }
             }
             KeyringError::MultipleEntries => {
                 "multiple archive keys found in the OS keyring for this account; expected exactly one"
             }
             KeyringError::Locked => "the OS keyring is locked; unlock it and try again",
-            KeyringError::ReadFailed => "could not read the archive key from the OS keyring",
+            KeyringError::ReadFailed => {
+                if windows {
+                    "could not read the archive key from Windows Credential Manager; make sure ZapFast is linked, and run as the same Windows user who uses ZapFast from a normal desktop session (not SSH, a service, a scheduled task, or \"Run as another user\" / an administrator account)"
+                } else {
+                    "could not read the archive key from the OS keyring"
+                }
+            }
             KeyringError::InvalidKeyLength => {
                 "the archive key in the OS keyring is invalid (expected 32 bytes)"
             }
-        };
-        f.write_str(msg)
+        }
+    }
+}
+
+impl fmt::Display for KeyringError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message_for_platform(cfg!(windows)))
     }
 }
 

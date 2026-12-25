@@ -138,11 +138,13 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist/$stage" | Out-Null
           Copy-Item target/release/zapfast-reader.exe "dist/$stage/zapfast-reader.exe"
           Copy-Item target/release/zapfast-mcp.exe "dist/$stage/zapfast-mcp.exe"
+          Copy-Item install.ps1 "dist/$stage/install.ps1"
           Copy-Item README.md "dist/$stage/README.md"
           Copy-Item LICENSE "dist/$stage/LICENSE"
           Copy-Item THIRD-PARTY-LICENSES.txt "dist/$stage/THIRD-PARTY-LICENSES.txt"
           Compress-Archive -Path "dist/$stage" -DestinationPath "dist/$archive" -Force
           Remove-Item -Recurse -Force "dist/$stage"
+          Copy-Item install.ps1 "dist/install.ps1"
 
       - name: Upload release artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -172,7 +174,7 @@ jobs:
 
       - name: Generate and verify checksums
         run: |
-          (cd dist && sha256sum zapfast-reader-*.tar.gz zapfast-reader-*.zip > SHA256SUMS)
+          (cd dist && sha256sum zapfast-reader-*.tar.gz zapfast-reader-*.zip install.ps1 > SHA256SUMS)
           cat dist/SHA256SUMS
           (cd dist && sha256sum -c SHA256SUMS)
 
@@ -182,7 +184,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" dist/zapfast-reader-*.tar.gz dist/zapfast-reader-*.zip dist/SHA256SUMS \
+          gh release create "$TAG" dist/zapfast-reader-*.tar.gz dist/zapfast-reader-*.zip dist/install.ps1 dist/SHA256SUMS \
             --verify-tag \
             --title "$TAG" \
             --generate-notes
