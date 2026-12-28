@@ -34,12 +34,12 @@ Read-only command-line tool (`zapfast-reader`) and local stdio MCP server (`zapf
 
 ### Linux: prebuilt binaries
 
-Download the tarball and its `SHA256SUMS` file from [GitHub Releases](https://github.com/Supertocho80/zapfast-reader-rs/releases). SQLCipher and OpenSSL are statically linked; glibc 2.35 or newer is required (Ubuntu 22.04, Debian 12, Fedora 36 or later).
+Download the tarball and its `SHA256SUMS` file from [GitHub Releases](https://github.com/Supertocho80/zapfast-reader/releases). SQLCipher and OpenSSL are statically linked; glibc 2.35 or newer is required (Ubuntu 22.04, Debian 12, Fedora 36 or later).
 
 ```bash
 # Replace VERSION with the release version
 VERSION=1.2.1
-BASE_URL="https://github.com/Supertocho80/zapfast-reader-rs/releases/download/v${VERSION}"
+BASE_URL="https://github.com/Supertocho80/zapfast-reader/releases/download/v${VERSION}"
 ARCHIVE="zapfast-reader-${VERSION}-x86_64-linux.tar.gz"
 
 curl -fsSLO "${BASE_URL}/${ARCHIVE}"
@@ -55,17 +55,17 @@ Make sure `~/.local/bin` is on your `PATH`, then check it with `zapfast-reader -
 
 ### Windows: prebuilt binaries
 
-1. Sign in to GitHub and download `zapfast-reader-<version>-x86_64-windows.zip` from [Releases](https://github.com/Supertocho80/zapfast-reader-rs/releases/latest).
+1. Download `zapfast-reader-<version>-x86_64-windows.zip` from [Releases](https://github.com/Supertocho80/zapfast-reader/releases/latest).
 2. Unzip it (right click, *Extract all*).
 3. Double-click `install.cmd`. If Windows asks whether to run it, confirm.
 4. Open a **new** Command Prompt (`cmd`) window and run `zapfast-reader --chats --limit 5`.
 
 **Use Command Prompt, not PowerShell:** Windows PowerShell 5.1 garbles accents and emoji when it captures or redirects the output (see [Troubleshooting](#troubleshooting)), while `cmd` keeps them as UTF-8.
 
-While this repository is private, anonymous downloads return 404. If it is public, this single command in `cmd` also installs it:
+Alternatively, this single command in `cmd` downloads and installs it:
 
 ```bat
-powershell -NoProfile -ExecutionPolicy Bypass -c "irm https://github.com/Supertocho80/zapfast-reader-rs/releases/latest/download/install.ps1 | iex"
+powershell -NoProfile -ExecutionPolicy Bypass -c "irm https://github.com/Supertocho80/zapfast-reader/releases/latest/download/install.ps1 | iex"
 ```
 
 The installer installs the files next to it (or, run on its own, downloads the latest release and verifies `SHA256SUMS`), putting `zapfast-reader.exe` and `zapfast-mcp.exe` in `%LOCALAPPDATA%\Programs\zapfast-reader`, adds that folder to your user `PATH`, and runs a quick check.
@@ -76,7 +76,7 @@ Or install manually without the script:
 # Replace the version with the release version
 $Version = "1.2.1"
 $Name = "zapfast-reader-$Version-x86_64-windows"
-$Base = "https://github.com/Supertocho80/zapfast-reader-rs/releases/download/v$Version"
+$Base = "https://github.com/Supertocho80/zapfast-reader/releases/download/v$Version"
 $Dest = "$env:LOCALAPPDATA\Programs\zapfast-reader"
 
 Set-Location $env:TEMP
@@ -96,8 +96,8 @@ The binaries need no other runtime. They are not code-signed, so SmartScreen or 
 1. Clone the repository:
 
 ```bash
-git clone https://github.com/Supertocho80/zapfast-reader-rs.git
-cd zapfast-reader-rs
+git clone https://github.com/Supertocho80/zapfast-reader.git
+cd zapfast-reader
 ```
 
 2. Build both release binaries (`zapfast-reader` and `zapfast-mcp`):

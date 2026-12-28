@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.89"
 license = "GPL-3.0-only"
 description = "Read-only CLI and MCP server for ZapFast's SQLCipher-encrypted WhatsApp archive"
-repository = "https://github.com/Supertocho80/zapfast-reader-rs"
+repository = "https://github.com/Supertocho80/zapfast-reader"
 readme = "README.md"
 
 [features]

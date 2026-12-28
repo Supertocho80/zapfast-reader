@@ -20,7 +20,7 @@ param(
     }
 
     $destDir = Join-Path $env:LOCALAPPDATA "Programs\zapfast-reader"
-    $repo = "Supertocho80/zapfast-reader-rs"
+    $repo = "Supertocho80/zapfast-reader"
     $tempDir = $null
 
     try {
