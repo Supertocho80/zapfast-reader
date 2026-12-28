@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 
 use crate::json::PyJson;
 use crate::platform;
-use crate::raw_media::{encode_hex_32, extract_audio_media};
+use crate::raw_media::extract_raw_media;
 
 /// Maximum permitted encrypted attachment download size (64 MiB).
 pub const MAX_MEDIA_BYTES: usize = 64 * 1024 * 1024;
@@ -34,6 +34,7 @@ type Aes256CbcDec = cbc::Decryptor<Aes256>;
 pub enum MediaKind {
     Audio,
     Image,
+    Sticker,
     Video,
     Document,
 }
@@ -43,7 +44,8 @@ impl MediaKind {
     pub fn from_attachment_kind(kind: &str) -> Option<Self> {
         match kind.to_ascii_lowercase().as_str() {
             "audio" | "ptt" | "voice" => Some(Self::Audio),
-            "image" | "sticker" => Some(Self::Image),
+            "image" => Some(Self::Image),
+            "sticker" => Some(Self::Sticker),
             "video" | "gif" | "ptv" => Some(Self::Video),
             "document" => Some(Self::Document),
             _ => None,
@@ -54,7 +56,7 @@ impl MediaKind {
     pub fn hkdf_info(self) -> &'static [u8] {
         match self {
             Self::Audio => b"WhatsApp Audio Keys",
-            Self::Image => b"WhatsApp Image Keys",
+            Self::Image | Self::Sticker => b"WhatsApp Image Keys",
             Self::Video => b"WhatsApp Video Keys",
             Self::Document => b"WhatsApp Document Keys",
         }
@@ -64,6 +66,7 @@ impl MediaKind {
         match self {
             Self::Audio => "audio",
             Self::Image => "image",
+            Self::Sticker => "sticker",
             Self::Video => "video",
             Self::Document => "document",
         }
@@ -74,6 +77,7 @@ impl MediaKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HashCheck {
     Verified,
+    Mismatch,
     Missing,
 }
 
@@ -81,6 +85,7 @@ impl HashCheck {
     pub fn label(self) -> &'static str {
         match self {
             Self::Verified => "ok",
+            Self::Mismatch => "mismatch",
             Self::Missing => "missing",
         }
     }
@@ -95,6 +100,7 @@ pub enum MediaError {
     InvalidUrl,
     MissingMediaKey,
     InvalidMediaKeyLength,
+    NoMediaKeyVerified,
     KeyDerivation,
     InvalidCiphertextLength,
     MacMismatch,
@@ -120,6 +126,7 @@ impl fmt::Display for MediaError {
             Self::InvalidUrl => f.write_str("URL de adjunto rechazada"),
             Self::MissingMediaKey => f.write_str("falta media_key"),
             Self::InvalidMediaKeyLength => f.write_str("longitud de media_key inválida"),
+            Self::NoMediaKeyVerified => f.write_str("no media key verified"),
             Self::KeyDerivation => f.write_str("error derivando claves de descifrado"),
             Self::InvalidCiphertextLength => f.write_str("tamaño de datos cifrados inválido"),
             Self::MacMismatch => f.write_str("verificación MAC fallida"),
@@ -147,12 +154,35 @@ impl std::error::Error for MediaError {}
 /// Sensitive fields are kept in memory only and never logged or formatted.
 pub struct MediaRecord {
     pub kind: Option<MediaKind>,
+    pub view_once: bool,
     pub direct_path: Option<String>,
     pub url: Option<String>,
     pub media_key: Option<Zeroizing<Vec<u8>>>,
     pub file_enc_sha256: Option<Vec<u8>>,
     pub file_sha256: Option<Vec<u8>>,
     pub mimetype: Option<String>,
+    pub raw_candidates: Vec<[u8; 32]>,
+}
+
+/// Cryptographically verified role assignment for 32-byte protobuf candidates.
+/// Sensitive fields are never printed in `Debug`.
+pub struct RoleAssignment {
+    pub media_key: Zeroizing<[u8; 32]>,
+    pub file_enc_sha256: Option<[u8; 32]>,
+    pub file_sha256: Option<[u8; 32]>,
+    pub enc_sha256_check: HashCheck,
+    pub file_sha256_check: HashCheck,
+    pub plaintext: Vec<u8>,
+}
+
+impl fmt::Debug for RoleAssignment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RoleAssignment")
+            .field("enc_sha256_check", &self.enc_sha256_check)
+            .field("file_sha256_check", &self.file_sha256_check)
+            .field("plaintext_len", &self.plaintext.len())
+            .finish()
+    }
 }
 
 fn lookup_field<'a>(
@@ -279,89 +309,13 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn set_media_field(obj: &mut PyJson, key: &str, val: PyJson) {
-    let PyJson::Object(entries) = obj else {
-        return;
-    };
-    let media_idx = if let Some(idx) = entries.iter().position(|(k, _)| k == "media") {
-        if entries[idx].1.as_object().is_none() {
-            entries[idx].1 = PyJson::Object(Vec::new());
-        }
-        idx
-    } else {
-        entries.push(("media".to_string(), PyJson::Object(Vec::new())));
-        entries.len() - 1
-    };
-
-    if let PyJson::Object(media_entries) = &mut entries[media_idx].1 {
-        if let Some((_, existing)) = media_entries.iter_mut().find(|(k, _)| k == key) {
-            *existing = val;
-        } else {
-            media_entries.push((key.to_string(), val));
-        }
-    }
-}
-
-/// Complete missing media fields in an attachment JSON object from the message's
-/// serialized protobuf `raw` BLOB when `kind == "audio"`.
-///
-/// Only applies when `kind` is `"audio"` and JSON lacks `direct_path`/`url` or `media_key`.
-/// Populates missing binary fields as 64-char hex strings and string fields verbatim.
-pub fn enrich_audio_media_from_raw(obj: &PyJson, raw: Option<&[u8]>) -> PyJson {
-    if obj.get("kind").and_then(PyJson::as_str) != Some("audio") {
-        return obj.clone();
-    }
-
+/// Return `true` if the attachment JSON marks the message as view-once (`view_once == true`).
+pub fn is_view_once(obj: &PyJson) -> bool {
     let media_obj = obj.get("media").filter(|v| v.as_object().is_some());
-    let has_direct_path =
-        non_empty_str(lookup_field(obj, media_obj, &["direct_path", "directPath"])).is_some();
-    let has_url = non_empty_str(lookup_field(obj, media_obj, &["url"])).is_some();
-    let has_media_key = lookup_field(obj, media_obj, &["media_key", "mediaKey"])
-        .and_then(decode_json_bytes)
-        .is_some();
-
-    let needs_fallback = (!has_direct_path && !has_url) || !has_media_key;
-    if !needs_fallback {
-        return obj.clone();
-    }
-
-    let Some(raw_bytes) = raw else {
-        return obj.clone();
-    };
-    let Some(extracted) = extract_audio_media(raw_bytes) else {
-        return obj.clone();
-    };
-
-    let has_file_enc_sha256 = lookup_field(obj, media_obj, &["file_enc_sha256", "fileEncSha256"])
-        .and_then(decode_json_bytes)
-        .is_some();
-    let has_file_sha256 = lookup_field(obj, media_obj, &["file_sha256", "fileSha256"])
-        .and_then(decode_json_bytes)
-        .is_some();
-
-    let mut enriched = obj.clone();
-
-    if !has_direct_path && let Some(dp) = extracted.direct_path {
-        set_media_field(&mut enriched, "direct_path", PyJson::Str(dp));
-    }
-    if !has_url && let Some(u) = extracted.url {
-        set_media_field(&mut enriched, "url", PyJson::Str(u));
-    }
-    if !has_media_key && let Some(k) = extracted.media_key {
-        set_media_field(&mut enriched, "media_key", PyJson::Str(encode_hex_32(&k)));
-    }
-    if !has_file_sha256 && let Some(h) = extracted.file_sha256 {
-        set_media_field(&mut enriched, "file_sha256", PyJson::Str(encode_hex_32(&h)));
-    }
-    if !has_file_enc_sha256 && let Some(h) = extracted.file_enc_sha256 {
-        set_media_field(
-            &mut enriched,
-            "file_enc_sha256",
-            PyJson::Str(encode_hex_32(&h)),
-        );
-    }
-
-    enriched
+    matches!(
+        lookup_field(obj, media_obj, &["view_once", "viewOnce"]),
+        Some(PyJson::Bool(true))
+    )
 }
 
 /// Extract media fields from an attachment JSON object for downloading and decryption.
@@ -370,45 +324,63 @@ pub fn extract_media_record(obj: &PyJson) -> MediaRecord {
 }
 
 /// Extract media fields from an attachment JSON object (with optional `messages.raw`
-/// fallback for audio) for downloading and decryption.
+/// fallback for any supported media kind) for downloading and decryption.
 pub fn extract_media_record_with_raw(obj: &PyJson, raw: Option<&[u8]>) -> MediaRecord {
-    let effective = enrich_audio_media_from_raw(obj, raw);
-    let kind = effective
+    let kind = obj
         .get("kind")
         .and_then(PyJson::as_str)
         .and_then(MediaKind::from_attachment_kind);
-    let media_obj = effective.get("media").filter(|v| v.as_object().is_some());
+    let view_once = is_view_once(obj);
+    let media_obj = obj.get("media").filter(|v| v.as_object().is_some());
 
-    let direct_path = non_empty_str(lookup_field(
-        &effective,
-        media_obj,
-        &["direct_path", "directPath"],
-    ))
-    .map(str::to_string);
-    let url = non_empty_str(lookup_field(&effective, media_obj, &["url"])).map(str::to_string);
-    let media_key = lookup_field(&effective, media_obj, &["media_key", "mediaKey"])
+    let mut direct_path =
+        non_empty_str(lookup_field(obj, media_obj, &["direct_path", "directPath"]))
+            .map(str::to_string);
+    let mut url = non_empty_str(lookup_field(obj, media_obj, &["url"])).map(str::to_string);
+    let media_key = lookup_field(obj, media_obj, &["media_key", "mediaKey"])
         .and_then(decode_json_bytes)
         .map(Zeroizing::new);
-    let file_enc_sha256 =
-        lookup_field(&effective, media_obj, &["file_enc_sha256", "fileEncSha256"])
-            .and_then(decode_json_bytes);
-    let file_sha256 = lookup_field(&effective, media_obj, &["file_sha256", "fileSha256"])
+    let file_enc_sha256 = lookup_field(obj, media_obj, &["file_enc_sha256", "fileEncSha256"])
         .and_then(decode_json_bytes);
-    let mimetype = non_empty_str(lookup_field(
-        &effective,
+    let file_sha256 =
+        lookup_field(obj, media_obj, &["file_sha256", "fileSha256"]).and_then(decode_json_bytes);
+    let mut mimetype = non_empty_str(lookup_field(
+        obj,
         media_obj,
         &["mimetype", "mime_type", "mimeType"],
     ))
     .map(str::to_string);
 
+    let needs_raw_fallback =
+        kind.is_some() && ((direct_path.is_none() && url.is_none()) || media_key.is_none());
+    let mut raw_candidates = Vec::new();
+
+    if needs_raw_fallback
+        && let Some(raw_bytes) = raw
+        && let Some(extracted) = extract_raw_media(raw_bytes)
+    {
+        if direct_path.is_none() {
+            direct_path = extracted.direct_path;
+        }
+        if url.is_none() {
+            url = extracted.url;
+        }
+        if mimetype.is_none() {
+            mimetype = extracted.mimetype;
+        }
+        raw_candidates = extracted.bytes_32;
+    }
+
     MediaRecord {
         kind,
+        view_once,
         direct_path,
         url,
         media_key,
         file_enc_sha256,
         file_sha256,
         mimetype,
+        raw_candidates,
     }
 }
 
@@ -517,7 +489,7 @@ pub fn decrypt_media(enc: &[u8], media_key: &[u8], kind: MediaKind) -> Result<Ve
         return Err(MediaError::InvalidCiphertextLength);
     }
     let (ciphertext, received_mac) = enc.split_at(enc.len() - MAC_LEN);
-    if ciphertext.len() % AES_BLOCK_LEN != 0 {
+    if !ciphertext.len().is_multiple_of(AES_BLOCK_LEN) {
         return Err(MediaError::InvalidCiphertextLength);
     }
 
@@ -551,6 +523,90 @@ pub fn verify_enc_sha256(enc: &[u8], expected: Option<&[u8]>) -> Result<HashChec
 /// Verify SHA-256 of the decrypted plaintext if an expected hash is present.
 pub fn verify_plain_sha256(plain: &[u8], expected: Option<&[u8]>) -> Result<HashCheck, MediaError> {
     verify_sha256(plain, expected, MediaError::PlainHashMismatch)
+}
+
+/// Assign `media_key`, `file_enc_sha256`, and `file_sha256` roles from an unordered
+/// list of 32-byte protobuf candidates by cryptographic verification:
+/// - Each candidate is tried as `media_key` via HKDF(`kind`) + HMAC-SHA256-10 + AES-256-CBC.
+/// - Once a candidate verifies the MAC and decrypts, remaining candidates are matched
+///   against `SHA-256(enc)` and `SHA-256(plaintext)` in constant time.
+/// - If no candidate verifies the MAC, returns `Err(MediaError::NoMediaKeyVerified)`.
+pub fn assign_roles(
+    enc: &[u8],
+    candidates: &[[u8; 32]],
+    kind: MediaKind,
+) -> Result<RoleAssignment, MediaError> {
+    if enc.len() < MAC_LEN + AES_BLOCK_LEN || !(enc.len() - MAC_LEN).is_multiple_of(AES_BLOCK_LEN) {
+        return Err(MediaError::InvalidCiphertextLength);
+    }
+    if candidates.is_empty() {
+        return Err(MediaError::NoMediaKeyVerified);
+    }
+
+    let mut matched: Option<(usize, [u8; 32], Vec<u8>)> = None;
+    for (idx, candidate) in candidates.iter().enumerate() {
+        match decrypt_media(enc, candidate, kind) {
+            Ok(plain) => {
+                matched = Some((idx, *candidate, plain));
+                break;
+            }
+            Err(MediaError::MacMismatch) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    let Some((key_idx, media_key, plaintext)) = matched else {
+        return Err(MediaError::NoMediaKeyVerified);
+    };
+
+    let enc_digest: [u8; 32] = Sha256::digest(enc).into();
+    let plain_digest: [u8; 32] = Sha256::digest(&plaintext).into();
+
+    let mut file_enc_sha256: Option<[u8; 32]> = None;
+    let mut file_sha256: Option<[u8; 32]> = None;
+    let mut unmatched_others: usize = 0;
+
+    for (idx, candidate) in candidates.iter().enumerate() {
+        if idx == key_idx {
+            continue;
+        }
+        if file_enc_sha256.is_none()
+            && bool::from(candidate.as_slice().ct_eq(enc_digest.as_slice()))
+        {
+            file_enc_sha256 = Some(*candidate);
+        } else if file_sha256.is_none()
+            && bool::from(candidate.as_slice().ct_eq(plain_digest.as_slice()))
+        {
+            file_sha256 = Some(*candidate);
+        } else {
+            unmatched_others += 1;
+        }
+    }
+
+    let enc_sha256_check = if file_enc_sha256.is_some() {
+        HashCheck::Verified
+    } else if unmatched_others > 0 {
+        HashCheck::Mismatch
+    } else {
+        HashCheck::Missing
+    };
+
+    let file_sha256_check = if file_sha256.is_some() {
+        HashCheck::Verified
+    } else if unmatched_others > 0 {
+        HashCheck::Mismatch
+    } else {
+        HashCheck::Missing
+    };
+
+    Ok(RoleAssignment {
+        media_key: Zeroizing::new(media_key),
+        file_enc_sha256,
+        file_sha256,
+        enc_sha256_check,
+        file_sha256_check,
+        plaintext,
+    })
 }
 
 fn verify_sha256(
@@ -637,24 +693,27 @@ pub fn extension_for_mimetype(mimetype: Option<&str>, kind: Option<MediaKind>) -
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        match base.as_str() {
-            "audio/ogg" | "audio/opus" => return "ogg",
-            "audio/mpeg" => return "mp3",
-            "audio/mp4" | "audio/aac" => return "m4a",
-            "image/jpeg" | "image/jpg" => return "jpg",
-            "image/png" => return "png",
-            "image/webp" => return "webp",
-            "image/gif" => return "gif",
-            "video/mp4" => return "mp4",
-            "video/3gpp" => return "3gp",
-            "application/pdf" => return "pdf",
-            "text/plain" => return "txt",
-            _ => {}
+        if !base.is_empty() {
+            return match base.as_str() {
+                "audio/ogg" | "audio/opus" => "ogg",
+                "audio/mpeg" => "mp3",
+                "audio/mp4" | "audio/aac" => "m4a",
+                "image/jpeg" | "image/jpg" => "jpg",
+                "image/png" => "png",
+                "image/webp" => "webp",
+                "image/gif" => "gif",
+                "video/mp4" => "mp4",
+                "video/3gpp" => "3gp",
+                "application/pdf" => "pdf",
+                "text/plain" => "txt",
+                _ => "bin",
+            };
         }
     }
     match kind {
         Some(MediaKind::Audio) => "ogg",
         Some(MediaKind::Image) => "jpg",
+        Some(MediaKind::Sticker) => "webp",
         Some(MediaKind::Video) => "mp4",
         Some(MediaKind::Document) | None => "bin",
     }
@@ -811,48 +870,91 @@ impl DownloadOutcome {
     }
 }
 
+/// Result of processing a single attachment in `--download-media`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachmentOutcome {
+    Downloaded(DownloadOutcome),
+    SkippedViewOnce {
+        index: usize,
+        kind: Option<MediaKind>,
+    },
+}
+
+impl AttachmentOutcome {
+    /// Format one user-facing output line (never contains URLs, keys, or mimetypes).
+    pub fn format_line(&self, timestamp: &str) -> String {
+        match self {
+            Self::Downloaded(outcome) => outcome.format_line(timestamp),
+            Self::SkippedViewOnce { index, kind } => {
+                let kind_str = kind.map(MediaKind::as_str).unwrap_or("other");
+                format!("#{index}  {timestamp}  {kind_str}  omitido (view-once)")
+            }
+        }
+    }
+}
+
 /// Download, verify, decrypt, and atomically save a single attachment into `dest_dir`.
 pub fn process_attachment(
     index: usize,
     obj: &PyJson,
     dest_dir: &Path,
-) -> Result<DownloadOutcome, MediaError> {
+) -> Result<AttachmentOutcome, MediaError> {
     process_attachment_with_raw(index, obj, None, dest_dir)
 }
 
 /// Download, verify, decrypt, and atomically save a single attachment into `dest_dir`,
-/// falling back to `messages.raw` for audio messages whose JSON lacks media metadata.
+/// falling back to `messages.raw` for any supported media kind whose JSON lacks media metadata.
 pub fn process_attachment_with_raw(
     index: usize,
     obj: &PyJson,
     raw: Option<&[u8]>,
     dest_dir: &Path,
-) -> Result<DownloadOutcome, MediaError> {
+) -> Result<AttachmentOutcome, MediaError> {
+    if is_view_once(obj) {
+        let kind = obj
+            .get("kind")
+            .and_then(PyJson::as_str)
+            .and_then(MediaKind::from_attachment_kind);
+        return Ok(AttachmentOutcome::SkippedViewOnce { index, kind });
+    }
+
     let record = extract_media_record_with_raw(obj, raw);
     let kind = record.kind.ok_or(MediaError::UnsupportedKind)?;
     let url = resolve_media_url(record.direct_path.as_deref(), record.url.as_deref())?;
-    let media_key = record.media_key.ok_or(MediaError::MissingMediaKey)?;
-    if media_key.len() != MEDIA_KEY_LEN {
-        return Err(MediaError::InvalidMediaKeyLength);
-    }
 
-    let enc = download_encrypted_media(&url)?;
-    let enc_check = verify_enc_sha256(&enc, record.file_enc_sha256.as_deref())?;
-    let plain = decrypt_media(&enc, &media_key, kind)?;
-    let plain_check = verify_plain_sha256(&plain, record.file_sha256.as_deref())?;
+    let (plain, enc_check, plain_check) = if let Some(media_key) = record.media_key {
+        if media_key.len() != MEDIA_KEY_LEN {
+            return Err(MediaError::InvalidMediaKeyLength);
+        }
+        let enc = download_encrypted_media(&url)?;
+        let enc_check = verify_enc_sha256(&enc, record.file_enc_sha256.as_deref())?;
+        let plain = decrypt_media(&enc, &media_key, kind)?;
+        let plain_check = verify_plain_sha256(&plain, record.file_sha256.as_deref())?;
+        (plain, enc_check, plain_check)
+    } else if !record.raw_candidates.is_empty() {
+        let enc = download_encrypted_media(&url)?;
+        let assigned = assign_roles(&enc, &record.raw_candidates, kind)?;
+        (
+            assigned.plaintext,
+            assigned.enc_sha256_check,
+            assigned.file_sha256_check,
+        )
+    } else {
+        return Err(MediaError::MissingMediaKey);
+    };
 
     let ext = extension_for_mimetype(record.mimetype.as_deref(), Some(kind));
     let filename = format!("media_{index:04}.{ext}");
     let path = write_private_file_atomic(dest_dir, &filename, &plain)?;
 
-    Ok(DownloadOutcome {
+    Ok(AttachmentOutcome::Downloaded(DownloadOutcome {
         index,
         kind,
         size_bytes: plain.len(),
         enc_sha256: enc_check,
         file_sha256: plain_check,
         path,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -920,6 +1022,7 @@ mod tests {
         for kind in [
             MediaKind::Audio,
             MediaKind::Image,
+            MediaKind::Sticker,
             MediaKind::Video,
             MediaKind::Document,
         ] {
@@ -1120,65 +1223,227 @@ mod tests {
         out.extend_from_slice(payload);
     }
 
-    /// (e) Integration fallback: an audio JSON object missing direct_path/url/media_key
-    /// is completed from `raw`, while non-audio kinds remain untouched.
+    /// Synthetic end-to-end test for all supported kinds (`audio`, `image`, `sticker`,
+    /// `video`, `document`) wrapped inside an `ephemeralMessage` protobuf envelope with
+    /// shuffled 32-byte fields and arbitrary field numbers.
     #[test]
-    fn test_audio_fallback_from_raw_completes_missing_fields() {
-        let key = [0x55u8; 32];
-        let plaintext = b"Synthetic audio payload decrypted via raw fallback";
-        let enc = encrypt_synthetic(plaintext, &key, MediaKind::Audio);
+    fn test_assign_roles_all_kinds_wrapped_protobuf_shuffled() {
+        let cases: &[(&str, MediaKind, &str, [usize; 3])] = &[
+            (
+                "audio",
+                MediaKind::Audio,
+                "audio/ogg; codecs=opus",
+                [0, 1, 2],
+            ),
+            ("image", MediaKind::Image, "image/jpeg", [2, 0, 1]),
+            ("sticker", MediaKind::Sticker, "image/webp", [1, 2, 0]),
+            ("video", MediaKind::Video, "video/mp4", [2, 1, 0]),
+            (
+                "document",
+                MediaKind::Document,
+                "application/pdf",
+                [1, 0, 2],
+            ),
+        ];
+
+        for (i, &(kind_str, kind, mime, perm)) in cases.iter().enumerate() {
+            let mut key = [0u8; 32];
+            for (b_idx, byte) in key.iter_mut().enumerate() {
+                *byte = ((i as u8).wrapping_mul(37))
+                    .wrapping_add(b_idx as u8)
+                    .wrapping_add(1);
+            }
+            let plaintext = format!("Synthetic payload for {kind_str} #{i}");
+            let enc = encrypt_synthetic(plaintext.as_bytes(), &key, kind);
+            let plain_sha: [u8; 32] = Sha256::digest(plaintext.as_bytes()).into();
+            let enc_sha: [u8; 32] = Sha256::digest(&enc).into();
+
+            let three = [key, enc_sha, plain_sha];
+            let url = format!("https://mmg.whatsapp.net/v/t62.7118-24/synth_{kind_str}_{i}");
+            let direct_path = format!("/v/t62.7118-24/synth_{kind_str}_{i}?ccb=11-4");
+
+            // Build inner media node with shuffled 32-byte fields and non-standard field numbers.
+            let mut media_node = Vec::new();
+            test_encode_ld(15, url.as_bytes(), &mut media_node);
+            test_encode_ld(19, mime.as_bytes(), &mut media_node);
+            test_encode_ld(21, &three[perm[0]], &mut media_node);
+            test_encode_ld(22, &three[perm[1]], &mut media_node);
+            test_encode_ld(23, &three[perm[2]], &mut media_node);
+            test_encode_ld(29, direct_path.as_bytes(), &mut media_node);
+
+            // Wrap in Message -> ephemeralMessage(40) -> FutureProofMessage(1) -> WebMessageInfo(2).
+            let mut inner_msg = Vec::new();
+            test_encode_ld(3, &media_node, &mut inner_msg);
+            let mut future_proof = Vec::new();
+            test_encode_ld(1, &inner_msg, &mut future_proof);
+            let mut outer_msg = Vec::new();
+            test_encode_ld(40, &future_proof, &mut outer_msg);
+            let mut raw_blob = Vec::new();
+            test_encode_ld(2, &outer_msg, &mut raw_blob);
+
+            let json_str =
+                format!(r#"{{"kind":"{kind_str}","media":{{"path":"/local/cache/x"}}}}"#);
+            let obj = crate::json::parse_json(&json_str).unwrap();
+
+            let record = extract_media_record_with_raw(&obj, Some(&raw_blob));
+            assert_eq!(record.kind, Some(kind));
+            assert_eq!(record.direct_path.as_deref(), Some(direct_path.as_str()));
+            assert_eq!(record.url.as_deref(), Some(url.as_str()));
+            assert_eq!(record.mimetype.as_deref(), Some(mime));
+            assert_eq!(record.raw_candidates.len(), 3);
+            assert_eq!(
+                resolve_media_url(record.direct_path.as_deref(), record.url.as_deref()),
+                Ok(format!("{WHATSAPP_MMG_ORIGIN}{direct_path}"))
+            );
+
+            let assigned = assign_roles(&enc, &record.raw_candidates, kind)
+                .expect("assign_roles should verify MAC and identify hashes");
+            assert_eq!(*assigned.media_key, key);
+            assert_eq!(assigned.file_enc_sha256, Some(enc_sha));
+            assert_eq!(assigned.file_sha256, Some(plain_sha));
+            assert_eq!(assigned.enc_sha256_check, HashCheck::Verified);
+            assert_eq!(assigned.file_sha256_check, HashCheck::Verified);
+            assert_eq!(assigned.plaintext, plaintext.as_bytes());
+
+            // Redacted Debug never leaks plaintext.
+            let dbg = format!("{assigned:?}");
+            assert!(!dbg.contains("Synthetic payload"));
+
+            // Missing raw leaves direct_path/url/raw_candidates empty.
+            let no_raw = extract_media_record_with_raw(&obj, None);
+            assert!(no_raw.direct_path.is_none());
+            assert!(no_raw.url.is_none());
+            assert!(no_raw.raw_candidates.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_assign_roles_wrong_key_and_hash_states() {
+        let key = [0x66u8; 32];
+        let plaintext = b"Synthetic bytes for role verification edge cases";
+        let enc = encrypt_synthetic(plaintext, &key, MediaKind::Video);
         let plain_sha: [u8; 32] = Sha256::digest(plaintext).into();
         let enc_sha: [u8; 32] = Sha256::digest(&enc).into();
 
-        let mut audio_proto = Vec::new();
-        test_encode_ld(
-            1,
-            b"https://mmg.whatsapp.net/v/t62.7117-24/99999_fallback",
-            &mut audio_proto,
+        // Wrong keys fail with NoMediaKeyVerified.
+        let wrong_candidates = [[0x01u8; 32], [0x02u8; 32], [0x03u8; 32]];
+        let err = assign_roles(&enc, &wrong_candidates, MediaKind::Video).unwrap_err();
+        assert_eq!(err, MediaError::NoMediaKeyVerified);
+        assert_eq!(err.to_string(), "no media key verified");
+
+        // Empty candidates fail with NoMediaKeyVerified.
+        assert_eq!(
+            assign_roles(&enc, &[], MediaKind::Video).unwrap_err(),
+            MediaError::NoMediaKeyVerified
         );
-        test_encode_ld(3, &plain_sha, &mut audio_proto);
-        test_encode_ld(7, &key, &mut audio_proto);
-        test_encode_ld(8, &enc_sha, &mut audio_proto);
-        test_encode_ld(9, b"/v/t62.7117-24/99999_fallback?ccb=11", &mut audio_proto);
 
-        let mut raw_blob = Vec::new();
-        test_encode_ld(2, &audio_proto, &mut raw_blob);
+        // Key alone: MAC verifies, both hashes reported as Missing.
+        let only_key = assign_roles(&enc, &[key], MediaKind::Video).expect("key alone verifies");
+        assert_eq!(only_key.enc_sha256_check, HashCheck::Missing);
+        assert_eq!(only_key.file_sha256_check, HashCheck::Missing);
+        assert_eq!(only_key.file_enc_sha256, None);
+        assert_eq!(only_key.file_sha256, None);
 
-        // Audio JSON with only local cache path (no direct_path, url, or media_key).
-        let audio_json = crate::json::parse_json(
-            r#"{"kind":"audio","mimetype":"audio/ogg; codecs=opus","media":{"path":"/local/cache/a.ogg"}}"#,
+        // Corrupted enc hash + valid plain hash: enc=Mismatch, plain=Verified.
+        let bad_hash = [0xEEu8; 32];
+        let enc_bad =
+            assign_roles(&enc, &[bad_hash, key, plain_sha], MediaKind::Video).expect("MAC valid");
+        assert_eq!(enc_bad.enc_sha256_check, HashCheck::Mismatch);
+        assert_eq!(enc_bad.file_sha256_check, HashCheck::Verified);
+        assert_eq!(enc_bad.file_sha256, Some(plain_sha));
+
+        // Valid enc hash + corrupted plain hash: enc=Verified, plain=Mismatch.
+        let plain_bad =
+            assign_roles(&enc, &[enc_sha, bad_hash, key], MediaKind::Video).expect("MAC valid");
+        assert_eq!(plain_bad.enc_sha256_check, HashCheck::Verified);
+        assert_eq!(plain_bad.file_sha256_check, HashCheck::Mismatch);
+        assert_eq!(plain_bad.file_enc_sha256, Some(enc_sha));
+    }
+
+    #[test]
+    fn test_view_once_is_skipped_without_download() {
+        let dir = TempDir::new("view-once");
+        let obj = crate::json::parse_json(
+            r#"{"kind":"image","view_once":true,"direct_path":"/v/t62/should_not_fetch"}"#,
         )
         .unwrap();
+        assert!(is_view_once(&obj));
 
-        let record = extract_media_record_with_raw(&audio_json, Some(&raw_blob));
+        let outcome =
+            process_attachment_with_raw(3, &obj, None, dir.path()).expect("view-once is not error");
         assert_eq!(
-            resolve_media_url(record.direct_path.as_deref(), record.url.as_deref()),
-            Ok("https://mmg.whatsapp.net/v/t62.7117-24/99999_fallback?ccb=11".to_string())
+            outcome,
+            AttachmentOutcome::SkippedViewOnce {
+                index: 3,
+                kind: Some(MediaKind::Image),
+            }
         );
-        let rec_key = record.media_key.expect("media_key from raw");
-        assert_eq!(rec_key.as_slice(), &key);
         assert_eq!(
-            verify_enc_sha256(&enc, record.file_enc_sha256.as_deref()),
-            Ok(HashCheck::Verified)
+            outcome.format_line("2024-12-24 01:26"),
+            "#3  2024-12-24 01:26  image  omitido (view-once)"
         );
-        let decrypted = decrypt_media(&enc, &rec_key, MediaKind::Audio).expect("decrypt");
-        assert_eq!(decrypted, plaintext);
-        assert_eq!(
-            verify_plain_sha256(&decrypted, record.file_sha256.as_deref()),
-            Ok(HashCheck::Verified)
-        );
+        // No file written to dest dir.
+        assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
 
-        // Missing raw leaves direct_path/url/media_key absent.
-        let no_raw = extract_media_record_with_raw(&audio_json, None);
-        assert!(no_raw.direct_path.is_none());
-        assert!(no_raw.url.is_none());
-        assert!(no_raw.media_key.is_none());
+        let normal = crate::json::parse_json(r#"{"kind":"image","view_once":false}"#).unwrap();
+        assert!(!is_view_once(&normal));
+    }
 
-        // Non-audio kind must NOT use the raw fallback.
-        let image_json =
-            crate::json::parse_json(r#"{"kind":"image","media":{"path":"/x.jpg"}}"#).unwrap();
-        let img_rec = extract_media_record_with_raw(&image_json, Some(&raw_blob));
-        assert!(img_rec.direct_path.is_none());
-        assert!(img_rec.media_key.is_none());
+    #[test]
+    fn test_extension_for_mimetype() {
+        assert_eq!(
+            extension_for_mimetype(Some("image/jpeg"), Some(MediaKind::Image)),
+            "jpg"
+        );
+        assert_eq!(
+            extension_for_mimetype(Some("image/png"), Some(MediaKind::Image)),
+            "png"
+        );
+        assert_eq!(
+            extension_for_mimetype(Some("image/webp"), Some(MediaKind::Sticker)),
+            "webp"
+        );
+        assert_eq!(
+            extension_for_mimetype(Some("video/mp4"), Some(MediaKind::Video)),
+            "mp4"
+        );
+        assert_eq!(
+            extension_for_mimetype(Some("audio/ogg"), Some(MediaKind::Audio)),
+            "ogg"
+        );
+        assert_eq!(
+            extension_for_mimetype(Some("audio/ogg; codecs=opus"), Some(MediaKind::Audio)),
+            "ogg"
+        );
+        assert_eq!(
+            extension_for_mimetype(Some("application/pdf"), Some(MediaKind::Document)),
+            "pdf"
+        );
+        // Any other mimetype maps to "bin", regardless of kind.
+        assert_eq!(
+            extension_for_mimetype(Some("application/octet-stream"), Some(MediaKind::Document)),
+            "bin"
+        );
+        assert_eq!(
+            extension_for_mimetype(Some("application/zip"), Some(MediaKind::Document)),
+            "bin"
+        );
+        assert_eq!(
+            extension_for_mimetype(Some("image/tiff"), Some(MediaKind::Image)),
+            "bin"
+        );
+        // Missing mimetype falls back by kind.
+        assert_eq!(extension_for_mimetype(None, Some(MediaKind::Audio)), "ogg");
+        assert_eq!(extension_for_mimetype(None, Some(MediaKind::Image)), "jpg");
+        assert_eq!(
+            extension_for_mimetype(None, Some(MediaKind::Sticker)),
+            "webp"
+        );
+        assert_eq!(extension_for_mimetype(None, Some(MediaKind::Video)), "mp4");
+        assert_eq!(
+            extension_for_mimetype(None, Some(MediaKind::Document)),
+            "bin"
+        );
+        assert_eq!(extension_for_mimetype(None, None), "bin");
     }
 }

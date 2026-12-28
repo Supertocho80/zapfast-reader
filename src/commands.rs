@@ -631,8 +631,12 @@ pub fn query_attachments(
                 continue;
             }
         }
-        let is_audio = obj.get("kind").and_then(PyJson::as_str) == Some("audio");
-        let raw_blob = if is_audio {
+        let is_supported_media = obj
+            .get("kind")
+            .and_then(PyJson::as_str)
+            .and_then(MediaKind::from_attachment_kind)
+            .is_some();
+        let raw_blob = if is_supported_media {
             match row.get_ref(6)? {
                 ValueRef::Blob(bytes) | ValueRef::Text(bytes) if !bytes.is_empty() => {
                     Some(bytes.to_vec())

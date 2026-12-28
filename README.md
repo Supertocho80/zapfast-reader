@@ -205,15 +205,16 @@ zapfast-reader --account 2 --chats --limit 10
 
 ### Descarga de adjuntos
 
-`--download-media DIR` descarga y descifra adjuntos en un directorio nuevo o vacío (requiere `--chat` o `--today`/`--since`, y admite `--last`, `--name` y `--attachments`):
+`--download-media DIR` descarga y descifra adjuntos (audio, imagen, sticker, vídeo y documento) en un directorio nuevo o vacío (requiere `--chat` o `--today`/`--since`, y admite `--last`, `--name` y `--attachments`):
 
 ```bash
 zapfast-reader --download-media DIR --chat "nombre" [--today | --since YYYY-MM-DD] [--last N] [--name TEXT]
 ```
 
-- **Red:** a diferencia del resto de la CLI, `--download-media` **sí hace un `GET` HTTPS anónimo** al CDN de WhatsApp para descargar el fichero cifrado. `zapfast-mcp` sigue sin hacer conexiones de red.
-- **Almacenamiento:** crea el directorio con permisos `0700` y los ficheros con `0600`, usando nombres generados y sin sobrescribir ficheros existentes.
-- **Metadatos y caducidad:** si el JSON del mensaje no trae los metadatos de media, se leen también del protobuf de la columna `raw`. Los adjuntos caducados (`404`/`410`) se informan sin reintentar.
+- **Red:** a diferencia del resto de la CLI, `--download-media` **sí hace un `GET` HTTPS anónimo** al CDN de WhatsApp para descargar el fichero cifrado y no envía nada más. `zapfast-mcp` sigue sin hacer conexiones de red.
+- **Almacenamiento y salida:** crea el directorio con permisos `0700` y los ficheros con `0600`, sin sobrescribir existentes, con nombre generado (`media_NNNN.<ext>`) y extensión según el `mimetype`. Cada línea de salida incluye la hora del mensaje.
+- **View once:** los adjuntos de ver una vez (*view once*) nunca se descargan; se omiten y se indican como `omitido (view-once)`.
+- **Metadatos y caducidad:** los metadatos se leen del JSON del mensaje o, si faltan, del protobuf de la columna `raw`. Los adjuntos caducados (`404`/`410`) se informan sin reintentar.
 
 ## MCP server
 

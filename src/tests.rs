@@ -1918,6 +1918,14 @@ fn test_query_attachments_reads_audio_fallback_from_messages_raw() {
     )
     .unwrap();
     conn.execute(
+        "INSERT INTO messages VALUES ('c1', 'u1', 'Bob', 0, 1735000150, ?1, ?2)",
+        rusqlite::params![
+            r#"{"kind":"image","media":{"path":"/local/only.jpg"}}"#,
+            raw_blob.as_slice()
+        ],
+    )
+    .unwrap();
+    conn.execute(
         "INSERT INTO messages VALUES ('c1', 'u1', 'Bob', 0, 1735000200, ?1, NULL)",
         rusqlite::params![r#"{"kind":"audio","media":{"path":"/local/missing.ogg"}}"#],
     )
@@ -1926,18 +1934,21 @@ fn test_query_attachments_reads_audio_fallback_from_messages_raw() {
     let res = query_attachments(&conn, Some("AudioChat"), None, None, None)
         .ok()
         .expect("query_attachments should succeed");
-    assert_eq!(res.hits.len(), 2);
+    assert_eq!(res.hits.len(), 3);
 
     let rec0 =
         crate::media::extract_media_record_with_raw(&res.hits[0].1, res.hits[0].0.raw.as_deref());
     assert_eq!(rec0.direct_path.as_deref(), Some("/v/t62/db_synth"));
-    assert_eq!(
-        rec0.media_key.as_deref().map(Vec::as_slice),
-        Some(&[0x42u8; 32][..])
-    );
+    assert!(rec0.raw_candidates.contains(&[0x42u8; 32]));
+    assert_eq!(rec0.raw_candidates.len(), 3);
 
     let rec1 =
         crate::media::extract_media_record_with_raw(&res.hits[1].1, res.hits[1].0.raw.as_deref());
-    assert!(rec1.direct_path.is_none());
-    assert!(rec1.media_key.is_none());
+    assert_eq!(rec1.direct_path.as_deref(), Some("/v/t62/db_synth"));
+    assert!(rec1.raw_candidates.contains(&[0x42u8; 32]));
+
+    let rec2 =
+        crate::media::extract_media_record_with_raw(&res.hits[2].1, res.hits[2].0.raw.as_deref());
+    assert!(rec2.direct_path.is_none());
+    assert!(rec2.raw_candidates.is_empty());
 }
