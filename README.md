@@ -8,7 +8,7 @@ Read-only command-line tool (`zapfast-reader`) and local stdio MCP server (`zapf
 
 > **Disclaimer:** `zapfast-reader` is an unofficial, independent tool and is not affiliated with, endorsed by, or maintained by ZapFast or WhatsApp.
 
-> **Privacy note:** The `zapfast-mcp` binary makes no network requests; `zapfast-reader` makes none except the anonymous HTTPS GET of `--download-media` described above, never write to `archive.db`, never open `session.db`, and redact WhatsApp JIDs and phone numbers before returning output. However, when you use `zapfast-mcp` with an AI client, whatever the MCP tools return is sent by that client to its configured AI provider.
+> **Privacy note:** Neither binary makes network requests except to download attachments when asked (`--download-media`, or the `download_attachments` MCP tool): an anonymous HTTPS GET to the WhatsApp CDN. Both never write to `archive.db`, never open `session.db`, and redact WhatsApp JIDs and phone numbers before returning output. However, when you use `zapfast-mcp` with an AI client, whatever the MCP tools return is sent by that client to its configured AI provider.
 
 **Contents:** [Requirements](#requirements) · [Installation](#installation) · [CLI usage](#usage-cli) · [MCP server](#mcp-server) · [Security](#security) · [Limitations](#limitations) · [What depends on official ZapFast](#what-depends-on-official-zapfast) · [Troubleshooting](#troubleshooting) · [Development](#development) · [Stability](#stability) · [License](#license)
 
@@ -38,7 +38,7 @@ Download the tarball and its `SHA256SUMS` file from [GitHub Releases](https://gi
 
 ```bash
 # Replace VERSION with the release version
-VERSION=1.2.1
+VERSION=1.3.0
 BASE_URL="https://github.com/Supertocho80/zapfast-reader/releases/download/v${VERSION}"
 ARCHIVE="zapfast-reader-${VERSION}-x86_64-linux.tar.gz"
 
@@ -74,7 +74,7 @@ Or install manually without the script:
 
 ```powershell
 # Replace the version with the release version
-$Version = "1.2.1"
+$Version = "1.3.0"
 $Name = "zapfast-reader-$Version-x86_64-windows"
 $Base = "https://github.com/Supertocho80/zapfast-reader/releases/download/v$Version"
 $Dest = "$env:LOCALAPPDATA\Programs\zapfast-reader"
@@ -217,23 +217,24 @@ zapfast-reader --account 2 --chats --limit 10
 zapfast-reader --download-media DIR --chat "name" [--today | --since YYYY-MM-DD] [--last N] [--name TEXT]
 ```
 
-- **Network:** unlike the rest of the CLI, `--download-media` **makes an anonymous HTTPS `GET`** to the WhatsApp CDN to fetch the encrypted file, and sends nothing else. `zapfast-mcp` still makes no network connections.
+- **Network:** unlike the rest of the CLI, `--download-media` **makes an anonymous HTTPS `GET`** to the WhatsApp CDN to fetch the encrypted file, and sends nothing else. The MCP tool `download_attachments` does the same.
 - **Storage and output:** on Unix the directory is created with `0700` permissions and files with `0600`. Existing files are never overwritten, names are generated (`media_NNNN.<ext>`) and the extension follows the `mimetype`. Each output line includes the message time.
 - **View once:** *view once* attachments are never downloaded; they are reported as `skipped (view-once)`.
 - **Metadata and expiry:** metadata is read from the message JSON or, if missing, from the protobuf in the `raw` column. Expired attachments (`404`/`410`) are reported without retrying.
 
 ## MCP server
 
-`zapfast-mcp` is a local, synchronous, stdio-only MCP server (newline-delimited JSON-RPC 2.0, no network listener). It exposes four read-only tools — all marked with `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, and `openWorldHint: false` — and provides **no** attachment extraction, sending, or writing tools:
+`zapfast-mcp` is a local, synchronous, stdio-only MCP server (newline-delimited JSON-RPC 2.0, no network listener). It exposes five tools. Four are read-only, marked with `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, and `openWorldHint: false` — and provides **no** attachment extraction, sending, or writing tools:
 
 - **`list_chats`**: list active chats ordered by recent activity (`groups_only`, `limit` default `40`, max `200`).
 - **`read_chat`**: read messages from a chat by partial match (`chat`, `today` or `since`, `last` default `50`, max `500`).
 - **`search_messages`**: search message text, captions, document file names and poll questions across all chats or a single chat (`query`, optional `chat`, `today` or `since`, `last` default `20`, max `200`).
 - **`list_attachments`**: list non-text attachments with safe scalar metadata (`chat`, `name`, `today` or `since`, `last` default `50`, max `200`). Attachments include only a `downloaded` boolean and never reveal local paths, URLs, keys, or hashes.
+- **`download_attachments`**: download and decrypt a chat's attachments (`chat` required; `name`, `today` or `since`, `last` default `10`, max `50`) and return the file paths. It is the only tool that uses the network and writes files. Each call saves into a new folder under `ZAPFAST_DOWNLOAD_DIR` (default `~/.local/share/zapfast-reader/downloads`, or `%LOCALAPPDATA%\zapfast-reader\downloads` on Windows); the client cannot choose the path. Downloaded files stay on disk until you delete them. Chat messages are untrusted and could try to talk the model into downloading, so keep your client's tool approval on.
 
 Every string returned by `zapfast-mcp` (chat names, senders, message texts, file names, metadata keys and values, candidates, and echoed queries) passes through the same JID and phone-number redaction as the CLI. Error messages returned to the client omit local filesystem paths.
 
-> **PRIVACY WARNING:** Although `zapfast-mcp` itself makes no network requests, **whatever its tools return is sent by your MCP client to that client's AI provider** (for example Anthropic or another configured model host). In addition, WhatsApp messages are **untrusted external text** that may contain prompt-injection attempts — be cautious when combining this server with tools that can take actions on your machine or external accounts.
+> **PRIVACY WARNING:** Apart from attachment downloads, `zapfast-mcp` makes no network requests, but **whatever its tools return is sent by your MCP client to that client's AI provider** (for example Anthropic or another configured model host). In addition, WhatsApp messages are **untrusted external text** that may contain prompt-injection attempts — be cautious when combining this server with tools that can take actions on your machine or external accounts.
 
 ### Claude Code
 
@@ -329,7 +330,7 @@ Any MCP client that supports local stdio servers can run:
 - **Redaction:** WhatsApp JIDs and phone numbers in the usual formats are replaced before output. Attachment metadata whose key contains `key`, `url`, `path`, `sha`, `hash`, `enc`, `thumb`, `token`, `jid`, or `link` is omitted.
 - **Terminal safety:** control characters, escape sequences, and invisible or bidirectional formatting characters in messages and names are neutralized, so a message cannot drive your terminal or hide a number from redaction.
 - **Attachment extraction (CLI only):** only regular files whose canonical path is inside the cache directory are copied. On Linux new destination directories get mode `0700` and files `0600`; on Windows new destination directories (and temporary copy directories) get an explicit protected DACL restricted to the owner and `SYSTEM`, and files created inside inherit it. Names reserved by Windows are changed, and existing files are never overwritten (` (2)`, ` (3)`, ... is added).
-- **MCP surface:** stdio only, no network listener, four read tools, validated arguments, input lines capped at 1 MiB, and error messages without local paths.
+- **MCP surface:** stdio only, no network listener, four read tools and one download tool that saves only under its own download folder, validated arguments, input lines capped at 1 MiB, and error messages without local paths.
 
 What it does **not** protect against: any program running as your user can already ask an unlocked keyring, or Windows Credential Manager, for the same key. Registering `zapfast-mcp` in an AI client gives that client access to your whole archive.
 

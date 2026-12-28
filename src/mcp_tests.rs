@@ -121,6 +121,68 @@ where
 }
 
 #[test]
+fn test_download_attachments() {
+    let dir = TempDir::new("download");
+    let db_dir = dir.path().join("acc");
+    let cache_dir = dir.path().join("cache");
+    let out_dir = dir.path().join("out");
+    fs::create_dir_all(&db_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+    let _writer = {
+        let conn = Connection::open(db_dir.join(DB_NAME)).unwrap();
+        create_schema(&conn, TEST_KEY_HEX);
+        conn.execute(
+            "INSERT INTO chats VALUES ('c1', 'Team', 'group', 1736935200)",
+            [],
+        )
+        .unwrap();
+        // Neither message can reach the network: one is view-once, the other has no URL.
+        for (ts, content) in [
+            (1736931600_i64, r#"{"kind":"image","view_once":true}"#),
+            (1736931700, r#"{"kind":"audio"}"#),
+        ] {
+            conn.execute(
+                "INSERT INTO messages VALUES ('c1', 'u1', 'Alice', 0, ?1, ?2)",
+                rusqlite::params![ts, content],
+            )
+            .unwrap();
+        }
+        conn
+    };
+    let cfg = make_cfg(&db_dir, &cache_dir, Madrid);
+
+    let mut without_dir = McpServer::new(cfg.clone(), ok_key);
+    let res = call_tool(
+        &mut without_dir,
+        "download_attachments",
+        json!({"chat": "Team"}),
+    );
+    assert_eq!(res["isError"], true);
+
+    let mut server = McpServer::new(cfg, ok_key).with_download_dir(out_dir.clone());
+    for args in [
+        json!({}),
+        json!({"chat": "Team", "last": 51}),
+        json!({"chat": "Team", "dir": "/"}),
+    ] {
+        assert_eq!(
+            call_tool(&mut server, "download_attachments", args)["isError"],
+            true
+        );
+    }
+    assert!(!out_dir.exists());
+
+    let res = call_tool(&mut server, "download_attachments", json!({"chat": "Team"}));
+    let sc = &res["structuredContent"];
+    assert_eq!(sc["total"], 2);
+    assert_eq!(sc["attachments"][0]["status"], "skipped_view_once");
+    assert_eq!(sc["attachments"][1]["status"], "error");
+    assert!(sc["attachments"][1]["error"].is_string());
+    let saved = PathBuf::from(sc["directory"].as_str().unwrap());
+    assert!(saved.starts_with(&out_dir));
+}
+
+#[test]
 fn test_mcp_cli_args_and_config_precedence() {
     let s = |arr: &[&str]| arr.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
 
@@ -248,12 +310,12 @@ fn test_mcp_protocol_framing_errors_and_lazy_startup() {
         .unwrap();
     assert_eq!(ping["result"], json!({}));
 
-    // tools/list: 4 tools, all read-only annotations, inputSchema additionalProperties:false, outputSchema.
+    // tools/list: 5 tools, the first four with read-only annotations, inputSchema additionalProperties:false, outputSchema.
     let list = server
         .handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
         .unwrap();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
@@ -261,10 +323,13 @@ fn test_mcp_protocol_framing_errors_and_lazy_startup() {
             "list_chats",
             "read_chat",
             "search_messages",
-            "list_attachments"
+            "list_attachments",
+            "download_attachments"
         ]
     );
-    for t in tools {
+    assert_eq!(tools[4]["annotations"]["readOnlyHint"], false);
+    assert_eq!(tools[4]["annotations"]["openWorldHint"], true);
+    for t in &tools[..4] {
         assert!(t["description"].as_str().is_some_and(|s| !s.is_empty()));
         assert_eq!(t["inputSchema"]["additionalProperties"], false);
         assert!(t["outputSchema"].is_object());

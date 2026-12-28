@@ -154,7 +154,7 @@ fn test_zapfast_mcp_binary_e2e_stdio() {
         &mut reader,
         &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
     );
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
 
     // 5. list_chats
     let chats = send_recv(
@@ -321,6 +321,13 @@ fn test_mcp_tool_schema_contract() {
         (
             "list_attachments".to_string(),
             (set(&[]), set(&["chat", "name", "today", "since", "last"])),
+        ),
+        (
+            "download_attachments".to_string(),
+            (
+                set(&["chat"]),
+                set(&["chat", "name", "today", "since", "last"]),
+            ),
         ),
     ]);
 
