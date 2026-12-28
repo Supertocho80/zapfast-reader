@@ -4,13 +4,13 @@
 
 Read-only command-line tool (`zapfast-reader`) and local stdio MCP server (`zapfast-mcp`) in Rust for inspecting ZapFast's SQLCipher-encrypted WhatsApp archive (`archive.db`).
 
-`zapfast-reader` lists chats, reads message history, searches message text, and lists or extracts already-downloaded attachments without modifying the archive or touching your WhatsApp session credentials. `zapfast-mcp` exposes the read-only query capabilities over the Model Context Protocol (MCP) on local stdio without any extraction, sending, or writing tools.
+`zapfast-reader` lists chats, reads message history, searches message text, and lists or extracts already-downloaded attachments without modifying the archive or touching your WhatsApp session credentials. The only exception is `--download-media`, which makes one anonymous HTTPS GET per attachment to fetch the encrypted file from WhatsApp's CDN. `zapfast-mcp` exposes the read-only query capabilities over the Model Context Protocol (MCP) on local stdio without any extraction, sending, or writing tools.
 
 > **Disclaimer:** `zapfast-reader` is an unofficial, independent tool and is not affiliated with, endorsed by, or maintained by ZapFast or WhatsApp.
 
-> **Privacy note:** The `zapfast-reader` and `zapfast-mcp` binaries themselves make no network requests, never write to `archive.db`, never open `session.db`, and redact WhatsApp JIDs and phone numbers before returning output. However, when you use `zapfast-mcp` with an AI client, whatever the MCP tools return is sent by that client to its configured AI provider.
+> **Privacy note:** The `zapfast-mcp` binary makes no network requests; `zapfast-reader` makes none except the anonymous HTTPS GET of `--download-media` described above, never write to `archive.db`, never open `session.db`, and redact WhatsApp JIDs and phone numbers before returning output. However, when you use `zapfast-mcp` with an AI client, whatever the MCP tools return is sent by that client to its configured AI provider.
 
-**Contents:** [Requirements](#requirements) · [Installation](#installation) · [CLI usage](#usage-cli) · [MCP server](#mcp-server) · [Security](#security) · [Limitations](#limitations) · [Troubleshooting](#troubleshooting) · [Development](#development) · [Stability](#stability) · [License](#license)
+**Contents:** [Requirements](#requirements) · [Installation](#installation) · [CLI usage](#usage-cli) · [MCP server](#mcp-server) · [Security](#security) · [Limitations](#limitations) · [What depends on official ZapFast](#what-depends-on-official-zapfast) · [Troubleshooting](#troubleshooting) · [Development](#development) · [Stability](#stability) · [License](#license)
 
 ## Requirements
 
@@ -38,7 +38,7 @@ Download the tarball and its `SHA256SUMS` file from [GitHub Releases](https://gi
 
 ```bash
 # Replace VERSION with the release version
-VERSION=1.0.0
+VERSION=1.2.0
 BASE_URL="https://github.com/Supertocho80/zapfast-reader-rs/releases/download/v${VERSION}"
 ARCHIVE="zapfast-reader-${VERSION}-x86_64-linux.tar.gz"
 
@@ -55,11 +55,26 @@ Make sure `~/.local/bin` is on your `PATH`, then check it with `zapfast-reader -
 
 ### Windows: prebuilt binaries
 
-Open PowerShell as your normal user (no administrator rights needed):
+1. Sign in to GitHub and download `zapfast-reader-<version>-x86_64-windows.zip` from [Releases](https://github.com/Supertocho80/zapfast-reader-rs/releases/latest).
+2. Unzip it (right click, *Extract all*).
+3. Double-click `install.cmd`. If Windows asks whether to run it, confirm.
+4. Open a **new** Command Prompt (`cmd`) window and run `zapfast-reader --chats --limit 5`.
+
+**Use Command Prompt, not PowerShell:** Windows PowerShell 5.1 garbles accents and emoji when it captures or redirects the output (see [Troubleshooting](#troubleshooting)), while `cmd` keeps them as UTF-8.
+
+While this repository is private, anonymous downloads return 404. If it is public, this single command in `cmd` also installs it:
+
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -c "irm https://github.com/Supertocho80/zapfast-reader-rs/releases/latest/download/install.ps1 | iex"
+```
+
+The installer installs the files next to it (or, run on its own, downloads the latest release and verifies `SHA256SUMS`), putting `zapfast-reader.exe` and `zapfast-mcp.exe` in `%LOCALAPPDATA%\Programs\zapfast-reader`, adds that folder to your user `PATH`, and runs a quick check.
+
+Or install manually without the script:
 
 ```powershell
 # Replace the version with the release version
-$Version = "1.0.0"
+$Version = "1.2.0"
 $Name = "zapfast-reader-$Version-x86_64-windows"
 $Base = "https://github.com/Supertocho80/zapfast-reader-rs/releases/download/v$Version"
 $Dest = "$env:LOCALAPPDATA\Programs\zapfast-reader"
@@ -67,10 +82,7 @@ $Dest = "$env:LOCALAPPDATA\Programs\zapfast-reader"
 Set-Location $env:TEMP
 Invoke-WebRequest "$Base/$Name.zip" -OutFile "$Name.zip"
 Invoke-WebRequest "$Base/SHA256SUMS" -OutFile SHA256SUMS
-
-# Must print True
-(Select-String "$Name.zip" SHA256SUMS).Line.Split(" ")[0] -eq (Get-FileHash "$Name.zip").Hash
-
+(Select-String "$Name.zip" SHA256SUMS).Line.Split(" ")[0] -eq (Get-FileHash "$Name.zip").Hash  # must print True
 Expand-Archive "$Name.zip" -DestinationPath . -Force
 New-Item -ItemType Directory -Force $Dest | Out-Null
 Copy-Item "$Name\*" $Dest -Force
@@ -78,12 +90,6 @@ Copy-Item "$Name\*" $Dest -Force
 ```
 
 The binaries need no other runtime. They are not code-signed, so SmartScreen or an antivirus may warn about them; check the hash above, or build from source.
-
-To run `zapfast-reader` from any folder, add it to your user `PATH` and open a new terminal:
-
-```powershell
-[Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path", "User") + ";$env:LOCALAPPDATA\Programs\zapfast-reader", "User")
-```
 
 ### Build from source
 
@@ -160,7 +166,7 @@ Precedence is **CLI option > environment variable > default**. Empty environment
 
 | Setting | CLI option | Environment variable |
 | --- | --- | --- |
-| Account ID (default `1`) | `--account ID` | `ZAPFAST_ACCOUNT` |
+| Account ID (default `1`, or auto-detected if unique) | `--account ID` | `ZAPFAST_ACCOUNT` |
 | State root | `--state-dir DIR` | `ZAPFAST_STATE_DIR` |
 | Cache root | `--cache-dir DIR` | `ZAPFAST_CACHE_DIR` |
 | Timezone (default: the system's, else `UTC`) | `--timezone IANA` | `ZAPFAST_TIMEZONE` |
@@ -172,7 +178,7 @@ Default directories, the same ones ZapFast uses:
 | State root | `$XDG_STATE_HOME/zapfast`, else `~/.local/state/zapfast` | `%LOCALAPPDATA%\paolino\zapfast\data` |
 | Cache root | `$XDG_CACHE_HOME/zapfast`, else `~/.cache/zapfast` | `%LOCALAPPDATA%\paolino\zapfast\cache` |
 
-The archive is always `<state root>/accounts/<account>/archive.db`. The portable ZIP and the installer of ZapFast for Windows use the same directories. If ZapFast runs as a Flatpak, its files are under `~/.var/app/rocks.zapfast.ZapFast/`; pass both directories (for example `--state-dir ~/.var/app/rocks.zapfast.ZapFast/.local/state/zapfast --cache-dir ~/.var/app/rocks.zapfast.ZapFast/cache/zapfast`). The Flatpak setup has not been tested.
+The archive is always `<state root>/accounts/<account>/archive.db`. When neither `--account` nor `ZAPFAST_ACCOUNT` is set and account `1` has no `archive.db`, both `zapfast-reader` and `zapfast-mcp` automatically select the account if exactly one other valid account has an `archive.db` (an explicit `--account` or `ZAPFAST_ACCOUNT` is never overridden). The portable ZIP and the installer of ZapFast for Windows use the same directories. If ZapFast runs as a Flatpak, its files are under `~/.var/app/rocks.zapfast.ZapFast/`; pass both directories (for example `--state-dir ~/.var/app/rocks.zapfast.ZapFast/.local/state/zapfast --cache-dir ~/.var/app/rocks.zapfast.ZapFast/cache/zapfast`). The Flatpak setup has not been tested.
 
 ### Exit codes
 
@@ -322,7 +328,7 @@ Any MCP client that supports local stdio servers can run:
 - **Read-only:** only `archive.db` and its `-wal`/`-shm` files are opened, and nothing is created next to them. `session.db`, which holds the WhatsApp session, is never touched.
 - **Redaction:** WhatsApp JIDs and phone numbers in the usual formats are replaced before output. Attachment metadata whose key contains `key`, `url`, `path`, `sha`, `hash`, `enc`, `thumb`, `token`, `jid`, or `link` is omitted.
 - **Terminal safety:** control characters, escape sequences, and invisible or bidirectional formatting characters in messages and names are neutralized, so a message cannot drive your terminal or hide a number from redaction.
-- **Attachment extraction (CLI only):** only regular files whose canonical path is inside the cache directory are copied. On Linux new destination directories get mode `0700` and files `0600`; on Windows they inherit the permissions of the parent folder. Names reserved by Windows are changed, and existing files are never overwritten (` (2)`, ` (3)`, ... is added).
+- **Attachment extraction (CLI only):** only regular files whose canonical path is inside the cache directory are copied. On Linux new destination directories get mode `0700` and files `0600`; on Windows new destination directories (and temporary copy directories) get an explicit protected DACL restricted to the owner and `SYSTEM`, and files created inside inherit it. Names reserved by Windows are changed, and existing files are never overwritten (` (2)`, ` (3)`, ... is added).
 - **MCP surface:** stdio only, no network listener, four read tools, validated arguments, input lines capped at 1 MiB, and error messages without local paths.
 
 What it does **not** protect against: any program running as your user can already ask an unlocked keyring, or Windows Credential Manager, for the same key. Registering `zapfast-mcp` in an AI client gives that client access to your whole archive.
@@ -334,14 +340,22 @@ The tool contains no key and no user-specific data. It only reads the archive of
 ## Limitations
 
 - Linux and Windows only, `x86_64` only. There is no macOS or ARM build.
+- On Windows, ZapFast itself needs a graphics driver with OpenGL 2.1 or newer. Without one (typical in virtual machines) it stops before showing the QR code, so there is no archive or key to read.
 - On Windows it must run in your own desktop session. Credential Manager can be unavailable over SSH, in services, or in scheduled tasks that run while you are logged out.
-- It sees only what ZapFast has stored locally. It does not download history or media.
+- It sees only what ZapFast has stored locally. It does not download history or media: only `zapfast-reader --download-media` fetches already-stored encrypted attachments from the CDN.
 - It depends on ZapFast's internal database layout, which can change in any ZapFast update.
 - Redaction is pattern-based. Unusual formats, numbers under 9 characters, or numbers written in words can pass, and long numbers that are not phones (order numbers, ISO dates) can be redacted.
 - **Archived chats and chats locked in ZapFast are included.** The lock is a ZapFast interface feature, not encryption, and this tool does not apply it.
 - Audio, images, and video are not transcribed or described. Reactions, quoted messages, and edit history are not shown.
 - Chats are selected by name. Two chats with exactly the same name cannot be told apart.
 - If the process is killed while it reads a temporary copy (see below), that encrypted copy can remain in `zapfast-reader-*` under `$TMPDIR`, `/tmp` or `%TEMP%`. It is safe to delete.
+
+## What depends on official ZapFast
+
+`zapfast-reader` and `zapfast-mcp` only read the local archive and keyring entry that official ZapFast creates:
+
+- **OpenGL 2.1 requirement:** ZapFast itself requires OpenGL 2.1, so it does not start on Microsoft Basic Display Adapter or on some VMs and RDP sessions without GPU/OpenGL support.
+- **Account setup and sync:** linking WhatsApp by QR code, creating the archive key in the OS keyring, defining the `archive.db` schema/layout, and downloading message history or media are all ZapFast's responsibilities.
 
 ## How the database is opened
 
@@ -352,12 +366,12 @@ The tool contains no key and no user-specific data. It only reads the archive of
 
 ## Troubleshooting
 
-- **`error: archive.db not found in <dir>; use --state-dir or --account to select a different ZapFast state directory or account`**
-  ZapFast's archive file was not found at the resolved path. Verify that ZapFast is installed and linked, or pass `--state-dir` / `--account` (or set `ZAPFAST_STATE_DIR` / `ZAPFAST_ACCOUNT`).
+- **`error: archive.db not found...`**
+  Either ZapFast's state directory does not exist yet (install ZapFast, open it, link WhatsApp, and run as the same user), other accounts have an archive (pass `--account ID`), or ZapFast has not created an archive yet (open ZapFast and link an account). You can also override the location with `--state-dir` / `--account` (or `ZAPFAST_STATE_DIR` / `ZAPFAST_ACCOUNT`).
 - **`error: could not connect to the Secret Service keyring; make sure a keyring daemon is running`**
   No Secret Service provider responded over D-Bus. Make sure your desktop keyring daemon (e.g. GNOME Keyring) is running in the current session.
-- **`error: could not access Windows Credential Manager; ...`**
-  Run the tool from a normal terminal in your own desktop session, not over SSH or from a service.
+- **`error: ... Windows Credential Manager; ...`**
+  Make sure ZapFast is linked, and run as the same Windows user who uses ZapFast from a normal desktop session (not SSH, a service, a scheduled task, or "Run as another user" / an administrator account).
 - **`error: no archive key found in the OS keyring for this account; make sure ZapFast is linked and check --state-dir / --account`**
   The keyring entry for `rocks.zapfast.ZapFast` matching the canonical account state directory was not found. Confirm you are pointing at the exact state directory and account that ZapFast uses.
 - **`error: the OS keyring is locked; unlock it and try again`**
@@ -372,8 +386,8 @@ The tool contains no key and no user-specific data. It only reads the archive of
   Adjust the `--chat` value; use `--chats` to see the available names.
 - **`error: sqlcipher: error ...`**
   SQLCipher could not open or read the archive. `NotADatabase` means the keyring key does not match it. `the archive layout is not recognized` means a ZapFast update changed its database; look for a newer `zapfast-reader`.
-- **Accents or emoji look wrong in Windows PowerShell when piping or redirecting**
-  Output is UTF-8. Run `[Console]::OutputEncoding = [Text.Encoding]::UTF8` first.
+- **Accents or emoji look wrong in Windows PowerShell 5.1**
+  Output is UTF-8, but PowerShell 5.1 decodes it with the legacy console code page when piping, capturing or redirecting. Use Command Prompt, or run `[Console]::OutputEncoding = [Text.Encoding]::UTF8` first.
 
 ## Development
 

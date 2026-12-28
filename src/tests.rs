@@ -1952,3 +1952,225 @@ fn test_query_attachments_reads_audio_fallback_from_messages_raw() {
     assert!(rec2.direct_path.is_none());
     assert!(rec2.raw_candidates.is_empty());
 }
+
+#[test]
+fn test_account_auto_detection() {
+    use crate::config::{ConfigOpts, resolve_config_opts};
+
+    let base = TestTempDir::new("autodetect");
+    let state_root = base.path().join("state");
+    let accounts_dir = state_root.join("accounts");
+    fs::create_dir_all(accounts_dir.join("work_2")).unwrap();
+    fs::write(accounts_dir.join("work_2").join(DB_NAME), b"").unwrap();
+    // Invalid account ID directory and empty account directory are ignored.
+    fs::create_dir_all(accounts_dir.join("bad id")).unwrap();
+    fs::write(accounts_dir.join("bad id").join(DB_NAME), b"").unwrap();
+    fs::create_dir_all(accounts_dir.join("empty_acc")).unwrap();
+
+    let base_env = EnvConfig {
+        zapfast_state_dir: Some(state_root.to_string_lossy().into_owned()),
+        zapfast_cache_dir: Some(base.path().join("cache").to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+
+    // 1. Neither --account nor ZAPFAST_ACCOUNT set; account 1 missing; exactly one valid other exists.
+    let cfg = resolve_config_opts(&ConfigOpts::default(), &base_env, Some("UTC")).unwrap();
+    assert_eq!(cfg.account, "work_2");
+    assert_eq!(cfg.account_state_dir, accounts_dir.join("work_2"));
+
+    // 2. Explicit --account is never overridden.
+    let explicit_opts = ConfigOpts {
+        account: Some("custom".to_string()),
+        ..Default::default()
+    };
+    let cfg_explicit = resolve_config_opts(&explicit_opts, &base_env, Some("UTC")).unwrap();
+    assert_eq!(cfg_explicit.account, "custom");
+
+    // 3. Explicit ZAPFAST_ACCOUNT is never overridden.
+    let mut env_acc = base_env.clone();
+    env_acc.zapfast_account = Some("env_only".to_string());
+    let cfg_env = resolve_config_opts(&ConfigOpts::default(), &env_acc, Some("UTC")).unwrap();
+    assert_eq!(cfg_env.account, "env_only");
+
+    // 4. Two other valid accounts with archive.db -> stay on default "1" (ambiguous).
+    fs::create_dir_all(accounts_dir.join("personal")).unwrap();
+    fs::write(accounts_dir.join("personal").join(DB_NAME), b"").unwrap();
+    let cfg_multi = resolve_config_opts(&ConfigOpts::default(), &base_env, Some("UTC")).unwrap();
+    assert_eq!(cfg_multi.account, "1");
+
+    // 5. Account "1" exists alongside another account -> use "1".
+    fs::remove_dir_all(accounts_dir.join("personal")).unwrap();
+    fs::create_dir_all(accounts_dir.join("1")).unwrap();
+    fs::write(accounts_dir.join("1").join(DB_NAME), b"").unwrap();
+    let cfg_default = resolve_config_opts(&ConfigOpts::default(), &base_env, Some("UTC")).unwrap();
+    assert_eq!(cfg_default.account, "1");
+}
+
+#[test]
+fn test_missing_archive_messages_cli_and_mcp() {
+    use crate::config::{ResolvedConfig, missing_archive_message};
+
+    let base = TestTempDir::new("missing-msgs");
+    let missing_root = base.path().join("no-zapfast");
+    let cache = base.path().join("cache");
+
+    // (a) State root does not exist.
+    let cfg_a = ResolvedConfig {
+        account: "1".to_string(),
+        state_root: missing_root.clone(),
+        account_state_dir: missing_root.join("accounts").join("1"),
+        cache_dir: cache.clone(),
+        timezone: chrono_tz::UTC,
+    };
+    let cli_a = missing_archive_message(&cfg_a, true);
+    let mcp_a = missing_archive_message(&cfg_a, false);
+    for msg in [&cli_a, &mcp_a] {
+        assert!(msg.contains("archive.db not found"), "got: {msg}");
+        assert!(msg.contains("ZapFast data not found"), "got: {msg}");
+        assert!(msg.contains("install ZapFast"), "got: {msg}");
+        assert!(msg.contains("same user"), "got: {msg}");
+    }
+    assert!(
+        cli_a.contains(&missing_root.to_string_lossy().into_owned()),
+        "CLI should show path: {cli_a}"
+    );
+    assert!(
+        !mcp_a.contains(&missing_root.to_string_lossy().into_owned()),
+        "MCP must omit local path: {mcp_a}"
+    );
+
+    // (b) Several accounts have archive.db.
+    let multi_root = base.path().join("multi");
+    fs::create_dir_all(multi_root.join("accounts").join("alpha")).unwrap();
+    fs::write(multi_root.join("accounts").join("alpha").join(DB_NAME), b"").unwrap();
+    fs::create_dir_all(multi_root.join("accounts").join("beta")).unwrap();
+    fs::write(multi_root.join("accounts").join("beta").join(DB_NAME), b"").unwrap();
+    let cfg_b = ResolvedConfig {
+        account: "1".to_string(),
+        state_root: multi_root.clone(),
+        account_state_dir: multi_root.join("accounts").join("1"),
+        cache_dir: cache.clone(),
+        timezone: chrono_tz::UTC,
+    };
+    let cli_b = missing_archive_message(&cfg_b, true);
+    let mcp_b = missing_archive_message(&cfg_b, false);
+    for msg in [&cli_b, &mcp_b] {
+        assert!(msg.contains("archive.db not found"), "got: {msg}");
+        assert!(msg.contains("alpha"), "got: {msg}");
+        assert!(msg.contains("beta"), "got: {msg}");
+        assert!(msg.contains("--account"), "got: {msg}");
+        assert!(
+            !msg.contains(&multi_root.to_string_lossy().into_owned()),
+            "unexpected path: {msg}"
+        );
+    }
+
+    // (c) State root exists, no archive yet.
+    let empty_root = base.path().join("empty-root");
+    fs::create_dir_all(&empty_root).unwrap();
+    let cfg_c = ResolvedConfig {
+        account: "1".to_string(),
+        state_root: empty_root.clone(),
+        account_state_dir: empty_root.join("accounts").join("1"),
+        cache_dir: cache,
+        timezone: chrono_tz::UTC,
+    };
+    let cli_c = missing_archive_message(&cfg_c, true);
+    let mcp_c = missing_archive_message(&cfg_c, false);
+    for msg in [&cli_c, &mcp_c] {
+        assert!(msg.contains("archive.db not found"), "got: {msg}");
+        assert!(msg.contains("no archive exists yet"), "got: {msg}");
+        assert!(msg.contains("link an account"), "got: {msg}");
+    }
+    assert!(
+        cli_c.contains(&cfg_c.account_state_dir.to_string_lossy().into_owned()),
+        "CLI should show path: {cli_c}"
+    );
+    assert!(
+        !mcp_c.contains(&empty_root.to_string_lossy().into_owned()),
+        "MCP must omit local path: {mcp_c}"
+    );
+}
+
+#[test]
+fn test_keyring_error_messages_windows_and_linux() {
+    use crate::keyring::KeyringError;
+
+    // Windows messages for NoEntry, ReadFailed, CannotConnect.
+    for err in [
+        KeyringError::NoEntry,
+        KeyringError::ReadFailed,
+        KeyringError::CannotConnect,
+    ] {
+        let msg = err.message_for_platform(true);
+        assert!(
+            msg.contains("same Windows user who uses ZapFast"),
+            "missing user hint in {err:?}: {msg}"
+        );
+        assert!(
+            msg.contains("normal desktop session"),
+            "missing session hint in {err:?}: {msg}"
+        );
+        assert!(msg.contains("SSH"), "missing SSH hint in {err:?}: {msg}");
+        assert!(
+            msg.contains("service"),
+            "missing service hint in {err:?}: {msg}"
+        );
+        assert!(
+            msg.contains("scheduled task"),
+            "missing scheduled task hint in {err:?}: {msg}"
+        );
+        assert!(
+            msg.contains("Run as another user"),
+            "missing Run as another user hint in {err:?}: {msg}"
+        );
+        assert!(
+            msg.contains("administrator"),
+            "missing administrator hint in {err:?}: {msg}"
+        );
+        assert!(
+            msg.contains("ZapFast is linked"),
+            "missing linked hint in {err:?}: {msg}"
+        );
+    }
+
+    // Linux messages unchanged.
+    assert_eq!(
+        KeyringError::CannotConnect.message_for_platform(false),
+        "could not connect to the Secret Service keyring; make sure a keyring daemon is running"
+    );
+    assert_eq!(
+        KeyringError::NoEntry.message_for_platform(false),
+        "no archive key found in the OS keyring for this account; make sure ZapFast is linked and check --state-dir / --account"
+    );
+    assert_eq!(
+        KeyringError::ReadFailed.message_for_platform(false),
+        "could not read the archive key from the OS keyring"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn test_windows_create_private_dir_and_file() {
+    use std::io::{ErrorKind, Write};
+
+    let base = TestTempDir::new("win-priv-dir");
+    let priv_dir = base.path().join("protected");
+
+    crate::platform::create_private_dir(&priv_dir).expect("create_private_dir");
+    assert!(priv_dir.is_dir());
+
+    let dup_err = crate::platform::create_private_dir(&priv_dir)
+        .expect_err("second create_private_dir must fail");
+    assert_eq!(dup_err.kind(), ErrorKind::AlreadyExists);
+
+    let file_path = priv_dir.join("secret.txt");
+    {
+        let mut f = crate::platform::create_private_file(&file_path).expect("create_private_file");
+        f.write_all(b"hello").expect("write");
+    }
+    assert_eq!(fs::read(&file_path).expect("read"), b"hello");
+
+    fs::remove_file(&file_path).expect("remove file");
+    fs::remove_dir(&priv_dir).expect("remove dir");
+}
