@@ -250,9 +250,9 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
     }
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
-        let hi = hex_nibble(chunk[0])?;
-        let lo = hex_nibble(chunk[1])?;
+    for &[hi_c, lo_c] in bytes.as_chunks::<2>().0 {
+        let hi = hex_nibble(hi_c)?;
+        let lo = hex_nibble(lo_c)?;
         out.push((hi << 4) | lo);
     }
     Some(out)
