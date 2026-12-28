@@ -38,7 +38,7 @@ Download the tarball and its `SHA256SUMS` file from [GitHub Releases](https://gi
 
 ```bash
 # Replace VERSION with the release version
-VERSION=1.2.0
+VERSION=1.2.1
 BASE_URL="https://github.com/Supertocho80/zapfast-reader-rs/releases/download/v${VERSION}"
 ARCHIVE="zapfast-reader-${VERSION}-x86_64-linux.tar.gz"
 
@@ -74,7 +74,7 @@ Or install manually without the script:
 
 ```powershell
 # Replace the version with the release version
-$Version = "1.2.0"
+$Version = "1.2.1"
 $Name = "zapfast-reader-$Version-x86_64-windows"
 $Base = "https://github.com/Supertocho80/zapfast-reader-rs/releases/download/v$Version"
 $Dest = "$env:LOCALAPPDATA\Programs\zapfast-reader"
@@ -209,18 +209,18 @@ zapfast-reader --attachments --chat "Demo Project" --name ".pdf" --extract ~/dem
 zapfast-reader --account 2 --chats --limit 10
 ```
 
-### Descarga de adjuntos
+### Downloading attachments
 
-`--download-media DIR` descarga y descifra adjuntos (audio, imagen, sticker, vídeo y documento) en un directorio nuevo o vacío (requiere `--chat` o `--today`/`--since`, y admite `--last`, `--name` y `--attachments`):
+`--download-media DIR` downloads and decrypts attachments (audio, image, sticker, video and document) into a new or empty directory. It requires `--chat` or `--today`/`--since`, and accepts `--last`, `--name` and `--attachments`:
 
 ```bash
-zapfast-reader --download-media DIR --chat "nombre" [--today | --since YYYY-MM-DD] [--last N] [--name TEXT]
+zapfast-reader --download-media DIR --chat "name" [--today | --since YYYY-MM-DD] [--last N] [--name TEXT]
 ```
 
-- **Red:** a diferencia del resto de la CLI, `--download-media` **sí hace un `GET` HTTPS anónimo** al CDN de WhatsApp para descargar el fichero cifrado y no envía nada más. `zapfast-mcp` sigue sin hacer conexiones de red.
-- **Almacenamiento y salida:** crea el directorio con permisos `0700` y los ficheros con `0600`, sin sobrescribir existentes, con nombre generado (`media_NNNN.<ext>`) y extensión según el `mimetype`. Cada línea de salida incluye la hora del mensaje.
-- **View once:** los adjuntos de ver una vez (*view once*) nunca se descargan; se omiten y se indican como `omitido (view-once)`.
-- **Metadatos y caducidad:** los metadatos se leen del JSON del mensaje o, si faltan, del protobuf de la columna `raw`. Los adjuntos caducados (`404`/`410`) se informan sin reintentar.
+- **Network:** unlike the rest of the CLI, `--download-media` **makes an anonymous HTTPS `GET`** to the WhatsApp CDN to fetch the encrypted file, and sends nothing else. `zapfast-mcp` still makes no network connections.
+- **Storage and output:** on Unix the directory is created with `0700` permissions and files with `0600`. Existing files are never overwritten, names are generated (`media_NNNN.<ext>`) and the extension follows the `mimetype`. Each output line includes the message time.
+- **View once:** *view once* attachments are never downloaded; they are reported as `skipped (view-once)`.
+- **Metadata and expiry:** metadata is read from the message JSON or, if missing, from the protobuf in the `raw` column. Expired attachments (`404`/`410`) are reported without retrying.
 
 ## MCP server
 

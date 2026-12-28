@@ -121,28 +121,28 @@ pub enum MediaError {
 impl fmt::Display for MediaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnsupportedKind => f.write_str("tipo de adjunto no soportado"),
+            Self::UnsupportedKind => f.write_str("unsupported attachment type"),
             Self::MissingUrl => f.write_str("falta direct_path/url"),
-            Self::InvalidUrl => f.write_str("URL de adjunto rechazada"),
+            Self::InvalidUrl => f.write_str("attachment URL rejected"),
             Self::MissingMediaKey => f.write_str("falta media_key"),
-            Self::InvalidMediaKeyLength => f.write_str("longitud de media_key inválida"),
+            Self::InvalidMediaKeyLength => f.write_str("invalid media_key length"),
             Self::NoMediaKeyVerified => f.write_str("no media key verified"),
             Self::KeyDerivation => f.write_str("error derivando claves de descifrado"),
-            Self::InvalidCiphertextLength => f.write_str("tamaño de datos cifrados inválido"),
-            Self::MacMismatch => f.write_str("verificación MAC fallida"),
-            Self::DecryptionFailed => f.write_str("error descifrando adjunto"),
+            Self::InvalidCiphertextLength => f.write_str("invalid encrypted data size"),
+            Self::MacMismatch => f.write_str("MAC verification failed"),
+            Self::DecryptionFailed => f.write_str("failed to decrypt attachment"),
             Self::EncHashMismatch => f.write_str("file_enc_sha256 no coincide"),
             Self::PlainHashMismatch => f.write_str("file_sha256 no coincide"),
-            Self::TooLarge => f.write_str("adjunto supera el límite de 64 MiB"),
-            Self::Expired => f.write_str("adjunto caducado / no disponible"),
-            Self::RedirectRejected => f.write_str("redirección HTTP rechazada"),
+            Self::TooLarge => f.write_str("attachment exceeds the 64 MiB limit"),
+            Self::Expired => f.write_str("attachment expired or unavailable"),
+            Self::RedirectRejected => f.write_str("HTTP redirect rejected"),
             Self::HttpStatus(code) => write!(f, "error HTTP {code}"),
-            Self::Network => f.write_str("error de red al descargar adjunto"),
+            Self::Network => f.write_str("network error while downloading attachment"),
             Self::OutputDirNotEmpty => {
-                f.write_str("el directorio de salida ya existe y no está vacío")
+                f.write_str("output directory already exists and is not empty")
             }
-            Self::OutputDirNotADir => f.write_str("la ruta de salida existe y no es un directorio"),
-            Self::FileExists => f.write_str("el fichero de salida ya existe"),
+            Self::OutputDirNotADir => f.write_str("output path exists and is not a directory"),
+            Self::FileExists => f.write_str("output file already exists"),
             Self::Io(msg) => write!(f, "error de E/S: {msg}"),
         }
     }
@@ -887,7 +887,7 @@ impl AttachmentOutcome {
             Self::Downloaded(outcome) => outcome.format_line(timestamp),
             Self::SkippedViewOnce { index, kind } => {
                 let kind_str = kind.map(MediaKind::as_str).unwrap_or("other");
-                format!("#{index}  {timestamp}  {kind_str}  omitido (view-once)")
+                format!("#{index}  {timestamp}  {kind_str}  skipped (view-once)")
             }
         }
     }
@@ -1380,7 +1380,7 @@ mod tests {
         );
         assert_eq!(
             outcome.format_line("2024-12-24 01:26"),
-            "#3  2024-12-24 01:26  image  omitido (view-once)"
+            "#3  2024-12-24 01:26  image  skipped (view-once)"
         );
         // No file written to dest dir.
         assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
