@@ -11,8 +11,10 @@ pub mod db;
 pub mod json;
 pub mod keyring;
 pub mod mcp;
+pub mod media;
 pub mod platform;
 pub mod pytext;
+pub mod raw_media;
 
 #[cfg(test)]
 mod mcp_tests;

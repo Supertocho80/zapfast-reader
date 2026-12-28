@@ -10,9 +10,9 @@ pub const HELP_TEXT: &str = "\
 usage: zapfast-reader [-h] [--version] [--chats] [--groups] [--limit LIMIT]
                       [--chat NAME] [--search TEXT]
                       [--today | --since YYYY-MM-DD] [--last LAST]
-                      [--attachments] [--extract DIR] [--name TEXT]
-                      [--account ID] [--state-dir DIR] [--cache-dir DIR]
-                      [--timezone IANA]
+                      [--attachments] [--extract DIR] [--download-media DIR]
+                      [--name TEXT] [--account ID] [--state-dir DIR]
+                      [--cache-dir DIR] [--timezone IANA]
 
 Read-only CLI for ZapFast's encrypted WhatsApp archive.
 
@@ -31,6 +31,8 @@ options:
                         metadata; supports --chat, --since/--today, --last
   --extract DIR         with --attachments and --chat: copy downloaded
                         attachments to DIR
+  --download-media DIR  download and decrypt attachments to a new or empty DIR
+                        (requires --chat or --today/--since)
   --name TEXT           with --attachments: only files whose name contains TEXT
   --account ID          ZapFast account ID (env: ZAPFAST_ACCOUNT, default: 1)
   --state-dir DIR       ZapFast state directory (env: ZAPFAST_STATE_DIR)
@@ -42,9 +44,9 @@ pub const USAGE_TEXT: &str = "\
 usage: zapfast-reader [-h] [--version] [--chats] [--groups] [--limit LIMIT]
                       [--chat NAME] [--search TEXT]
                       [--today | --since YYYY-MM-DD] [--last LAST]
-                      [--attachments] [--extract DIR] [--name TEXT]
-                      [--account ID] [--state-dir DIR] [--cache-dir DIR]
-                      [--timezone IANA]
+                      [--attachments] [--extract DIR] [--download-media DIR]
+                      [--name TEXT] [--account ID] [--state-dir DIR]
+                      [--cache-dir DIR] [--timezone IANA]
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +61,7 @@ pub struct Args {
     pub last: Option<i64>,
     pub attachments: bool,
     pub extract: Option<String>,
+    pub download_media: Option<String>,
     pub name: Option<String>,
     pub account: Option<String>,
     pub state_dir: Option<String>,
@@ -79,6 +82,7 @@ impl Default for Args {
             last: None,
             attachments: false,
             extract: None,
+            download_media: None,
             name: None,
             account: None,
             state_dir: None,
@@ -111,6 +115,7 @@ enum OptId {
     Last,
     Attachments,
     Extract,
+    DownloadMedia,
     Name,
     Account,
     StateDir,
@@ -196,6 +201,12 @@ const OPTS: &[OptSpec] = &[
         id: OptId::Extract,
         long: "--extract",
         display: "--extract",
+        takes_value: true,
+    },
+    OptSpec {
+        id: OptId::DownloadMedia,
+        long: "--download-media",
+        display: "--download-media",
         takes_value: true,
     },
     OptSpec {
@@ -624,6 +635,7 @@ pub fn parse_args(argv: &[String]) -> ParseOutcome {
                             args.since = Some(val);
                         }
                         OptId::Extract => args.extract = Some(val),
+                        OptId::DownloadMedia => args.download_media = Some(val),
                         OptId::Name => args.name = Some(val),
                         OptId::Account => args.account = Some(val),
                         OptId::StateDir => args.state_dir = Some(val),
@@ -648,7 +660,27 @@ pub fn parse_args(argv: &[String]) -> ParseOutcome {
     let chat_truthy = args.chat.as_deref().is_some_and(|s| !s.is_empty());
     let search_truthy = args.search.as_deref().is_some_and(|s| !s.is_empty());
     let name_truthy = args.name.as_deref().is_some_and(|s| !s.is_empty());
+    let since_truthy = args.since.as_deref().is_some_and(|s| !s.is_empty());
+    let download_set = args.download_media.is_some();
+    let media_mode = args.attachments || download_set;
 
+    if let Some(ref dest) = args.download_media {
+        if py_strip(dest).is_empty() {
+            return ParseOutcome::UsageError(format_usage_error(
+                "--download-media requires a destination directory",
+            ));
+        }
+        if args.extract.is_some() {
+            return ParseOutcome::UsageError(format_usage_error(
+                "--download-media cannot be combined with --extract",
+            ));
+        }
+        if !(chat_truthy || args.today || since_truthy) {
+            return ParseOutcome::UsageError(format_usage_error(
+                "--download-media requires --chat or a date range (--today / --since)",
+            ));
+        }
+    }
     if let Some(ref extract) = args.extract
         && !(args.attachments && chat_truthy && !py_strip(extract).is_empty())
     {
@@ -656,16 +688,19 @@ pub fn parse_args(argv: &[String]) -> ParseOutcome {
             "--extract requires --attachments, --chat, and a destination directory",
         ));
     }
-    if name_truthy && !args.attachments {
+    if name_truthy && !media_mode {
         return ParseOutcome::UsageError(format_usage_error(
             "--name can only be used with --attachments",
         ));
     }
-    if args.attachments {
+    if media_mode {
         if args.chats || search_truthy {
-            return ParseOutcome::UsageError(format_usage_error(
-                "--attachments can only be combined with --chat, --today/--since, and --last",
-            ));
+            let msg = if args.attachments {
+                "--attachments can only be combined with --chat, --today/--since, and --last"
+            } else {
+                "--download-media can only be combined with --chat, --today/--since, --last, and --name"
+            };
+            return ParseOutcome::UsageError(format_usage_error(msg));
         }
     } else {
         let modes = usize::from(args.chats) + usize::from(chat_truthy) + usize::from(search_truthy);

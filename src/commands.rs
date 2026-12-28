@@ -8,12 +8,13 @@ use chrono::{DateTime, NaiveDate, Offset, SecondsFormat, TimeZone};
 use chrono_tz::Tz;
 use regex::Regex;
 use rusqlite::Connection;
-use rusqlite::types::Value;
+use rusqlite::types::{Value, ValueRef};
 use zeroize::Zeroizing;
 
 use crate::cli::Args;
 use crate::db::{DbError, OpenRoute, QueryError, SqlVal, with_archive};
 use crate::json::{PyJson, content_text, parse_json};
+use crate::media::{MediaKind, prepare_output_dir, process_attachment_with_raw};
 use crate::platform;
 use crate::pytext::{
     clean, clean_line, expanduser, lexical_abspath, most_common, norm_visible, pad_left, pad_right,
@@ -107,6 +108,7 @@ pub struct MessageRow {
     pub from_me: bool,
     pub timestamp: f64,
     pub content: Option<String>,
+    pub raw: Option<Vec<u8>>,
 }
 
 pub fn kind_label(kind: Option<&str>) -> &str {
@@ -527,6 +529,7 @@ pub fn query_search_messages(
                 from_me: SqlVal::from_value_ref(row.get_ref(3)?).is_truthy(),
                 timestamp: SqlVal::from_value_ref(row.get_ref(4)?).as_f64_or_zero(),
                 content: Some(text),
+                raw: None,
             });
         }
     }
@@ -538,6 +541,18 @@ pub fn query_search_messages(
         chat,
         hits,
     })
+}
+
+fn messages_has_raw_column(conn: &Connection) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare("PRAGMA table_info(\"messages\")")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name = SqlVal::from_value_ref(row.get_ref(1)?).as_str_or_empty();
+        if name.eq_ignore_ascii_case("raw") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Shared query: list non-text attachments with optional chat, filename, and time filters.
@@ -573,8 +588,13 @@ pub fn query_attachments(
         params.push(Value::Integer(u));
         where_parts.push(format!("timestamp < ?{}", params.len()));
     }
+    let raw_expr = if messages_has_raw_column(conn)? {
+        "raw"
+    } else {
+        "NULL"
+    };
     let sql = format!(
-        "SELECT chat, sender, sender_name, from_me, timestamp, content FROM messages WHERE {}",
+        "SELECT chat, sender, sender_name, from_me, timestamp, content, {raw_expr} FROM messages WHERE {}",
         where_parts.join(" AND ")
     );
 
@@ -611,6 +631,17 @@ pub fn query_attachments(
                 continue;
             }
         }
+        let is_audio = obj.get("kind").and_then(PyJson::as_str) == Some("audio");
+        let raw_blob = if is_audio {
+            match row.get_ref(6)? {
+                ValueRef::Blob(bytes) | ValueRef::Text(bytes) if !bytes.is_empty() => {
+                    Some(bytes.to_vec())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         let msg = MessageRow {
             chat: SqlVal::from_value_ref(row.get_ref(0)?),
             sender: SqlVal::from_value_ref(row.get_ref(1)?),
@@ -618,6 +649,7 @@ pub fn query_attachments(
             from_me: SqlVal::from_value_ref(row.get_ref(3)?).is_truthy(),
             timestamp: SqlVal::from_value_ref(row.get_ref(4)?).as_f64_or_zero(),
             content: Some(raw),
+            raw: raw_blob,
         };
         hits.push((msg, obj));
     }
@@ -693,6 +725,7 @@ fn query_messages_for_chat(
                 from_me,
                 timestamp,
                 content,
+                raw: None,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -920,7 +953,7 @@ pub fn run_command(
             return Ok(LoadedData::Chats(query_chats(conn, args.groups)?));
         }
 
-        if args.attachments {
+        if args.attachments || args.download_media.is_some() {
             let res = query_attachments(
                 conn,
                 args.chat.as_deref(),
@@ -987,6 +1020,41 @@ pub fn run_command(
             chat,
             hits: parsed_hits,
         }) => {
+            if let Some(ref dest_arg) = args.download_media {
+                let expanded = expanduser(dest_arg);
+                let dest = lexical_abspath(&expanded).map_err(|e| {
+                    AppError::Fail(format!("could not resolve destination directory: {e}"))
+                })?;
+                prepare_output_dir(&dest).map_err(|e| AppError::Fail(e.to_string()))?;
+
+                let shown = match args.last {
+                    Some(n) if n != 0 => py_slice_tail(&parsed_hits, n),
+                    _ => &parsed_hits[..],
+                };
+                for (idx, (row, obj)) in shown.iter().enumerate() {
+                    let index = idx + 1;
+                    let dt_str = fmt_ts(row.timestamp, tz);
+                    match process_attachment_with_raw(index, obj, row.raw.as_deref(), &dest) {
+                        Ok(outcome) => {
+                            write_line(out, &outcome.format_line(&dt_str))?;
+                        }
+                        Err(err) => {
+                            let kind_label = obj
+                                .get("kind")
+                                .and_then(PyJson::as_str)
+                                .and_then(MediaKind::from_attachment_kind)
+                                .map(MediaKind::as_str)
+                                .unwrap_or("other");
+                            write_line(
+                                out,
+                                &format!("#{index}  {dt_str}  {kind_label}  error: {err}"),
+                            )?;
+                        }
+                    }
+                }
+                return Ok(route);
+            }
+
             let chat_names: HashMap<&SqlVal, &str> =
                 chats.iter().map(|c| (&c.id, c.name.as_str())).collect();
 

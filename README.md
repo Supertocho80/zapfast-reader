@@ -203,6 +203,18 @@ zapfast-reader --attachments --chat "Demo Project" --name ".pdf" --extract ~/dem
 zapfast-reader --account 2 --chats --limit 10
 ```
 
+### Descarga de adjuntos
+
+`--download-media DIR` descarga y descifra adjuntos en un directorio nuevo o vacío (requiere `--chat` o `--today`/`--since`, y admite `--last`, `--name` y `--attachments`):
+
+```bash
+zapfast-reader --download-media DIR --chat "nombre" [--today | --since YYYY-MM-DD] [--last N] [--name TEXT]
+```
+
+- **Red:** a diferencia del resto de la CLI, `--download-media` **sí hace un `GET` HTTPS anónimo** al CDN de WhatsApp para descargar el fichero cifrado. `zapfast-mcp` sigue sin hacer conexiones de red.
+- **Almacenamiento:** crea el directorio con permisos `0700` y los ficheros con `0600`, usando nombres generados y sin sobrescribir ficheros existentes.
+- **Metadatos y caducidad:** si el JSON del mensaje no trae los metadatos de media, se leen también del protobuf de la columna `raw`. Los adjuntos caducados (`404`/`410`) se informan sin reintentar.
+
 ## MCP server
 
 `zapfast-mcp` is a local, synchronous, stdio-only MCP server (newline-delimited JSON-RPC 2.0, no network listener). It exposes four read-only tools — all marked with `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, and `openWorldHint: false` — and provides **no** attachment extraction, sending, or writing tools:

@@ -192,6 +192,7 @@ fn test_sender_label() {
         from_me,
         timestamp: 0.0,
         content: None,
+        raw: None,
     };
 
     assert_eq!(sender_label(&mk(true, "u1", Some("Other")), &names), "Me");
@@ -1344,6 +1345,7 @@ fn test_sender_label_strips_controls_before_redaction_check() {
         from_me: false,
         timestamp: 0.0,
         content: None,
+        raw: None,
     };
 
     // Stray U+200E does not turn a valid name into "Unknown".
@@ -1844,4 +1846,98 @@ fn test_sqlcipher_special_chars_in_path_opens_direct_with_live_writer() {
     assert!(text.contains("Ana: Hello special path"), "got: {text}");
 
     drop(writer);
+}
+
+#[test]
+fn test_query_attachments_reads_audio_fallback_from_messages_raw() {
+    let dir = TestTempDir::new("query-att-raw");
+    let db_path = dir.path().join(DB_NAME);
+
+    let encode_ld = |field_num: u64, payload: &[u8], out: &mut Vec<u8>| {
+        let mut v = (field_num << 3) | 2;
+        loop {
+            let mut b = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+        let mut len = payload.len() as u64;
+        loop {
+            let mut b = (len & 0x7F) as u8;
+            len >>= 7;
+            if len != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if len == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(payload);
+    };
+
+    let mut audio_proto = Vec::new();
+    encode_ld(
+        1,
+        b"https://mmg.whatsapp.net/v/t62/db_synth",
+        &mut audio_proto,
+    );
+    encode_ld(3, &[0x21u8; 32], &mut audio_proto);
+    encode_ld(7, &[0x42u8; 32], &mut audio_proto);
+    encode_ld(8, &[0x84u8; 32], &mut audio_proto);
+    encode_ld(9, b"/v/t62/db_synth", &mut audio_proto);
+
+    let mut raw_blob = Vec::new();
+    encode_ld(2, &audio_proto, &mut raw_blob);
+
+    let conn = Connection::open(&db_path).expect("open db");
+    conn.execute_batch(&format!(
+        "PRAGMA key = \"x'{INVENTED_KEY_HEX}'\";
+         PRAGMA journal_mode = WAL;
+         CREATE TABLE chats (id TEXT PRIMARY KEY, name TEXT, kind TEXT, last_activity INTEGER);
+         CREATE TABLE contacts (id TEXT PRIMARY KEY, full_name TEXT, push_name TEXT, first_name TEXT);
+         CREATE TABLE messages (chat TEXT, sender TEXT, sender_name TEXT, from_me INTEGER, timestamp INTEGER, content TEXT, raw BLOB);"
+    ))
+    .expect("create schema with raw");
+    conn.execute(
+        "INSERT INTO chats VALUES ('c1', 'AudioChat', 'direct', 1735000200)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages VALUES ('c1', 'u1', 'Bob', 0, 1735000100, ?1, ?2)",
+        rusqlite::params![
+            r#"{"kind":"audio","mimetype":"audio/ogg","media":{"path":"/local/only.ogg"}}"#,
+            raw_blob.as_slice()
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages VALUES ('c1', 'u1', 'Bob', 0, 1735000200, ?1, NULL)",
+        rusqlite::params![r#"{"kind":"audio","media":{"path":"/local/missing.ogg"}}"#],
+    )
+    .unwrap();
+
+    let res = query_attachments(&conn, Some("AudioChat"), None, None, None)
+        .ok()
+        .expect("query_attachments should succeed");
+    assert_eq!(res.hits.len(), 2);
+
+    let rec0 =
+        crate::media::extract_media_record_with_raw(&res.hits[0].1, res.hits[0].0.raw.as_deref());
+    assert_eq!(rec0.direct_path.as_deref(), Some("/v/t62/db_synth"));
+    assert_eq!(
+        rec0.media_key.as_deref().map(Vec::as_slice),
+        Some(&[0x42u8; 32][..])
+    );
+
+    let rec1 =
+        crate::media::extract_media_record_with_raw(&res.hits[1].1, res.hits[1].0.raw.as_deref());
+    assert!(rec1.direct_path.is_none());
+    assert!(rec1.media_key.is_none());
 }
